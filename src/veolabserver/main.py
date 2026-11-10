@@ -61,15 +61,33 @@ def process_received(body, database):
         logging.info(f"Recibido {comando} muestra {json_body.get('codigoEntidadIgeo')} (empresa {client_id})")
         logging.debug(f"Payload recibido: {raw_json}")
 
+        # Con «Recibir como solicitudes» (ACCPAR.PARBIGS) las tomas entran como solicitudes de cliente; las que ya
+        # generaron su operación (o entraron antes como operaciones) siguen el camino de siempre
+        solicitudes = database.requests_enabled()
         if json_body['comando'] == 'CREATE' or json_body['comando'] is None:
-            database.create_sample(payload, client_id, igeo_id, raw_json)
+            if solicitudes:
+                database.create_request(payload, client_id, igeo_id, raw_json)
+            else:
+                database.create_sample(payload, client_id, igeo_id, raw_json)
         elif json_body['comando'] == 'UPDATE':
-            database.update_sample(payload, client_id, igeo_id, raw_json)
+            if not (solicitudes and database.update_request(payload, client_id, igeo_id, raw_json)):
+                database.update_sample(payload, client_id, igeo_id, raw_json)
         elif json_body['comando'] == 'DELETE':
-            database.delete_sample(payload)
+            if not (solicitudes and database.delete_request(payload, igeo_id)):
+                database.delete_sample(payload)
+
+        # Si la muestra había fallado antes y ahora entra (p.ej. al reenviarla), se quita
+        # su notificación de error. Solo Veolab 3 tiene estas notificaciones.
+        # Un fallo aquí no debe hacer pasar la muestra por no procesada.
+        if referencia and database.supports_notifications():
+            try:
+                database.clear_reception_notifications(referencia, commit=True)
+            except Exception as e:
+                logging.warning(f"No se pudo quitar la notificación de error de {referencia}: {e}")
 
     except json.JSONDecodeError as e:
         database.logdb("ERROR", "Error al decodificar el cuerpo JSON:", e, True)
+        database.notify_reception_error("", f"Mensaje de iGEO con JSON no válido: {e}")
     except Exception as e:
         # El mensaje se descarta (se hace ack igualmente), así que este aviso es el único
         # rastro que le queda al laboratorio: lleva la referencia de iGEO para poder
@@ -80,6 +98,7 @@ def process_received(body, database):
         else:
             texto = f"Muestra NO procesada{etiqueta}: sin referencia en el mensaje"
         database.logdb("ERROR", texto, e, True)
+        database.notify_reception_error(referencia, f"Muestra NO procesada{etiqueta}: {e}")
 
 
 def process_performed(body, database):
