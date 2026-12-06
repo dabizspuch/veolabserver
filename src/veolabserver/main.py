@@ -86,9 +86,12 @@ def process_received(body, database):
                 logging.warning(f"No se pudo quitar la notificación de error de {referencia}: {e}")
 
     except json.JSONDecodeError as e:
+        database.rollback()
         database.logdb("ERROR", "Error al decodificar el cuerpo JSON:", e, True)
         database.notify_reception_error("", f"Mensaje de iGEO con JSON no válido: {e}")
     except Exception as e:
+        # Lo grabado a medias se deshace antes de anotar el error (logdb confirma la transacción)
+        database.rollback()
         # El mensaje se descarta (se hace ack igualmente), así que este aviso es el único
         # rastro que le queda al laboratorio: lleva la referencia de iGEO para poder
         # reclamar el reenvío de la muestra.
@@ -116,8 +119,10 @@ def process_performed(body, database):
             database.logdb("ERROR", json_body['mensaje'], json_body['errores'], True)
 
     except json.JSONDecodeError as e:
+        database.rollback()
         database.logdb("ERROR", "Error al decodificar el cuerpo JSON:", e, True)
     except Exception as e:
+        database.rollback()
         database.logdb("ERROR", "Error inesperado:", e, True)
 
 

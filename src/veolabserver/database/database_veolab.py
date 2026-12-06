@@ -205,6 +205,16 @@ class DatabaseVeolab (object):
         self.connection.commit()
         return next_key
 
+    def rollback(self):
+        # Deshace lo que haya quedado a medias del mensaje en curso (p. ej. un alta que falla entre un INSERT y el
+        # siguiente). Sin esto, el registro del error en IGELOG, que confirma la transacción, lo dejaría grabado:
+        # una solicitud sin líneas o una operación sin parte de sus tablas.
+        try:
+            if self.connection is not None:
+                self.connection.rollback()
+        except pymysql.Error as e:
+            logging.warning(f"No se pudo deshacer la transacción en curso: {e}")
+
     def logdb(self, command, text, details, commit=False):
         val = None
         try:
@@ -674,7 +684,18 @@ class DatabaseVeolab (object):
         # Obtiene el autodefinible de Veolab para el campo de entrada que corresponda con la nomenclatura
         import re
         humanName = re.sub(r'([A-Z])', r' \1', field).capitalize()
-        query = "SELECT DEL3COD, AUT1COD FROM LABAUT WHERE AUTCNOM = %s"        
+        # La comparación de MySQL no distingue mayúsculas ni tildes, así que puede haber varios candidatos
+        # (LabTecnic tiene «Instalación» 1 e «Instalacion» 47). Orden fijo: primero los que no están de baja y,
+        # entre ellos, el de código menor, que es el que se ha usado siempre (antes salía por el orden de la clave
+        # primaria sin pedirlo). No se prefiere el nombre exacto: cambiaría el campo que reciben los laboratorios.
+        # Las filas de configuración de campos fijos (AUTCTDD = 'X', Veolab 3) no son autodefinibles.
+        query = "SELECT DEL3COD, AUT1COD FROM LABAUT WHERE AUTCNOM = %s"
+        if self.column_exists('LABAUT', 'AUTCTDD'):
+            query += " AND (AUTCTDD IS NULL OR AUTCTDD <> 'X')"
+        if self.column_exists('LABAUT', 'AUTBBAJ'):
+            query += " ORDER BY CASE WHEN AUTBBAJ = 'T' THEN 1 ELSE 0 END, DEL3COD, AUT1COD"
+        else:
+            query += " ORDER BY DEL3COD, AUT1COD"
         self.cursor.execute(query, (humanName, ))
         row = self.cursor.fetchone()
         if row is not None:
