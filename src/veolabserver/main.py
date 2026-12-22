@@ -9,7 +9,7 @@ import hashlib
 from logging.handlers import RotatingFileHandler
 from threading import Thread, Event
 from .database.database_config import DatabaseConfig
-from .database.database_veolab import DatabaseVeolab, normalize_igeo_codes
+from .database.database_veolab import DatabaseVeolab, DatabaseUnavailable, is_unavailable, normalize_igeo_codes
 from pika.exceptions import AMQPConnectionError, IncompatibleProtocolError
 
 db_cfg = DatabaseConfig()
@@ -46,6 +46,10 @@ def process_received(body, database):
     referencia = ""
     comando = ""
     try:
+        # La conexión puede haberse cerrado por inactividad. Se revisa antes de consultar nada: si no, no se vería que
+        # las tomas entran como solicitudes. Y se parte de una transacción nueva, para no leer datos antiguos
+        database.ensure_connection()
+        database.end_transaction()
         json_body = json.loads(body)
         # Se guardan antes de procesar: si algo falla, el aviso de IGELOG tiene que
         # identificar la muestra para que el laboratorio sepa cuál no ha entrado y
@@ -74,14 +78,15 @@ def process_received(body, database):
                 database.update_sample(payload, client_id, igeo_id, raw_json)
         elif json_body['comando'] == 'DELETE':
             if not (solicitudes and database.delete_request(payload, igeo_id)):
-                database.delete_sample(payload)
+                database.delete_sample(payload, client_id, igeo_id)
 
         # Si la muestra había fallado antes y ahora entra (p.ej. al reenviarla), se quita
         # su notificación de error. Solo Veolab 3 tiene estas notificaciones.
         # Un fallo aquí no debe hacer pasar la muestra por no procesada.
-        if referencia and database.supports_notifications():
+        if referencia:
             try:
-                database.clear_reception_notifications(referencia, commit=True)
+                if database.supports_notifications():
+                    database.clear_reception_notifications(referencia, commit=True)
             except Exception as e:
                 logging.warning(f"No se pudo quitar la notificación de error de {referencia}: {e}")
 
@@ -92,6 +97,9 @@ def process_received(body, database):
     except Exception as e:
         # Lo grabado a medias se deshace antes de anotar el error (logdb confirma la transacción)
         database.rollback()
+        if is_unavailable(e):
+            # No es culpa de la toma: no se descarta, se repite cuando la base de datos responda (handle_message)
+            raise DatabaseUnavailable(str(e)) from e
         # El mensaje se descarta (se hace ack igualmente), así que este aviso es el único
         # rastro que le queda al laboratorio: lleva la referencia de iGEO para poder
         # reclamar el reenvío de la muestra.
@@ -102,6 +110,29 @@ def process_received(body, database):
             texto = f"Muestra NO procesada{etiqueta}: sin referencia en el mensaje"
         database.logdb("ERROR", texto, e, True)
         database.notify_reception_error(referencia, f"Muestra NO procesada{etiqueta}: {e}")
+    finally:
+        # Todo lo que había que grabar ya está confirmado: las consultas de después no deben dejar una transacción abierta
+        database.end_transaction()
+
+
+def performed_sample(json_body):
+    # Referencia e id de iGEO de la muestra de una respuesta. En los rechazos, mensajeEnviado puede no venir; entonces el
+    # id se saca del texto de los errores («Formulario de ejecución no encontrado para id 5271404»)
+    enviado = json_body.get('mensajeEnviado')
+    if isinstance(enviado, str):
+        try:
+            enviado = json.loads(enviado)
+        except ValueError:
+            enviado = None
+    if not isinstance(enviado, dict):
+        enviado = {}
+    datos = enviado.get('datos') if isinstance(enviado.get('datos'), dict) else {}
+    referencia = datos.get('codigoMuestra') or enviado.get('codigoEntidadIgeo')
+    igeo_id = enviado.get('idEntidadIgeo') or datos.get('id')
+    if not igeo_id and not referencia:
+        encontrado = re.search(r"\bpara id (\d+)", str(json_body.get('errores') or ""))
+        igeo_id = int(encontrado.group(1)) if encontrado else None
+    return referencia, igeo_id
 
 
 def process_performed(body, database):
@@ -110,27 +141,34 @@ def process_performed(body, database):
         # La conexión MySQL de este listener puede haberse cerrado por inactividad;
         # la revalidamos/reconectamos antes de marcar la muestra o escribir en el log.
         database.ensure_connection()
+        database.end_transaction()
         json_body = json.loads(body)
+        referencia, igeo_id = performed_sample(json_body)
         if json_body['codigo'] == "1":  # Sin errores
-            codeSample = json_body['mensajeEnviado']['datos']['codigoMuestra']
-            database.mark_sample_report(codeSample)
-            database.logdb("OK", json_body['mensaje'], codeSample, True)
-        else:           
-            database.logdb("ERROR", json_body['mensaje'], json_body['errores'], True)
+            database.report_accepted(referencia, igeo_id, json_body['mensaje'])
+        else:
+            database.report_rejected(referencia, igeo_id, json_body.get('mensaje'), json_body.get('errores'))
 
     except json.JSONDecodeError as e:
         database.rollback()
         database.logdb("ERROR", "Error al decodificar el cuerpo JSON:", e, True)
     except Exception as e:
         database.rollback()
+        if is_unavailable(e):
+            raise DatabaseUnavailable(str(e)) from e
         database.logdb("ERROR", "Error inesperado:", e, True)
+    finally:
+        database.end_transaction()
 
 
-def process_reports(connection, channel):    
+def process_reports(connection, channel, environment=None):
     # Envía informes finalizados a la cola de analiticasRealizadas
     database = None
     try:
         database = DatabaseVeolab()
+        # El entorno es el de la conexión abierta, no el que haya ahora en Veolab: si se acaba de cambiar, los informes
+        # del nuevo esperan a que el servicio se reinicie con su servidor
+        database.environment = environment
         database.open()
 
         if database.connection is not None:
@@ -138,7 +176,7 @@ def process_reports(connection, channel):
             if reports is not None:                
                 for report in reports:
                     queue = report.get('cola') # or 'analiticasRealizadas'
-                    report_copy = {k: v for k, v in report.items() if k != 'cola'}
+                    report_copy = {k: v for k, v in report.items() if k not in ('cola', 'operacion')}
                     report_json = json.dumps(report_copy, ensure_ascii=False)
 
                     report_to_log = report_copy.copy()
@@ -170,7 +208,7 @@ def process_reports(connection, channel):
                                 properties=pika.BasicProperties(delivery_mode=2),
                                 mandatory=True
                             )
-                            database.mark_sample_sent(report['codigoEntidadIgeo'])
+                            database.mark_sample_sent(report['operacion'])
                             database.logdb("OK", "Informe enviado", report['codigoEntidadIgeo'], True)
                             break  # Éxito, salir del bucle de reintentos
                         
@@ -190,14 +228,43 @@ def process_reports(connection, channel):
             database.close()
 
 
+def handle_message(channel, method, body, database, process, queue):
+    # Trata un mensaje y lo confirma a RabbitMQ solo cuando ha quedado resuelto: grabado o, si el fallo es del propio
+    # mensaje, anotado y avisado. Si la base de datos no responde se espera y se repite, sin confirmarlo: así no se pierde y
+    # los siguientes entran después, en su orden. Si el servicio se para mientras tanto, RabbitMQ lo vuelve a entregar
+    espera = 5
+    desde = None
+    while not stop_event.is_set():
+        try:
+            process(body, database)
+            break
+        except Exception as e:
+            if not is_unavailable(e):
+                logging.error(f"Error al procesar mensaje en {queue}: {e}")
+                return
+            if desde is None:
+                desde = time.time()
+            logging.error(f"Base de datos no disponible. El mensaje de {queue} queda en espera, reintento en {espera}s: {e}")
+            # connection.sleep atiende los heartbeats; con time.sleep, RabbitMQ cerraría la conexión
+            channel.connection.sleep(espera)
+            espera = min(espera * 2, 60)
+            if not channel.is_open:
+                # RabbitMQ cierra el canal si se tarda mucho en confirmar (30 minutos). Al reiniciar, lo entrega de nuevo
+                logging.error(f"Canal de {queue} cerrado durante la espera, reiniciando servicio")
+                os._exit(1)
+    else:
+        return      # Parada del servicio: sin confirmar
+    channel.basic_ack(delivery_tag=method.delivery_tag)
+    if desde is not None:
+        minutos = max(1, round((time.time() - desde) / 60))
+        notify_db(database, "WARNING", "La base de datos no respondía: los mensajes de iGEO han esperado y se han procesado",
+                  f"{queue}, {minutos} min")
+
+
 def listener_receive(channel, database):
     # Escucha la cola analiticasRecibidas
     def callback(ch, method, properties, body):
-        try:
-            process_received(body, database)
-            ch.basic_ack(delivery_tag=method.delivery_tag)
-        except Exception as e:
-            logging.error(f"Error al procesar mensaje en analiticasRecibidas: {e}")            
+        handle_message(ch, method, body, database, process_received, 'analiticasRecibidas')
 
     def on_cancel_callback(method_frame):
         logging.warning(f"Consumidor cancelado en analiticasRecibidas: {method_frame}")
@@ -222,11 +289,7 @@ def listener_receive(channel, database):
 def listener_perform(channel, database):
     # Escucha la cola resultadoAnaliticasRealizadas
     def callback(ch, method, properties, body):
-        try:
-            process_performed(body, database)
-            ch.basic_ack(delivery_tag=method.delivery_tag)
-        except Exception as e:
-            logging.error(f"Error al procesar mensaje en resultadoAnaliticasRealizadas: {e}")   
+        handle_message(ch, method, body, database, process_performed, 'resultadoAnaliticasRealizadas')
 
     def on_cancel_callback(method_frame):
         logging.warning(f"Consumidor cancelado en resultadoAnaliticasRealizadas: {method_frame}")
@@ -246,16 +309,30 @@ def listener_perform(channel, database):
             logging.error(f"Conexión perdida en resultadoAnaliticasRealizadas, reiniciando servicio: {e}")
             os._exit(1)
 
+def wait_rabbit_config(database):
+    # Configuración de RabbitMQ. Si la base de datos no responde, espera a que lo haga: sin esto, el servicio se quedaba en
+    # marcha sin escuchar una cola o sin enviar informes. None si se pide parada
+    while not stop_event.is_set():
+        try:
+            database.ensure_connection()
+            return database.get_rabbit_config()
+        except Exception as e:
+            if not is_unavailable(e):
+                raise
+            logging.error(f"Base de datos no disponible al arrancar, reintento en 10s: {e}")
+            stop_event.wait(10)
+    return None
+
 def process_reports_loop():
     database = DatabaseVeolab()
-    database.open()
-    rb_config = database.get_rabbit_config() if database.connection else None
+    rb_config = wait_rabbit_config(database)
     database.close()
 
     if not rb_config or not is_valid_rabbit_config(rb_config):
         logging.error("Configuración RabbitMQ inválida. No se puede iniciar el bucle de informes.")
         return
 
+    environment = DatabaseVeolab.config_environment(rb_config)
     seconds = int(rb_config.get('PARNSEC', 60))
     if seconds <= 0:
         seconds = 60
@@ -279,7 +356,7 @@ def process_reports_loop():
                 channel.confirm_delivery()
                 logging.info("Canal RabbitMQ creado correctamente.")
 
-            process_reports(connection, channel)
+            process_reports(connection, channel, environment)
         except Exception as e:
             logging.error(f"Error en el bucle de informes: {e}")
 
@@ -300,7 +377,7 @@ def process_reports_loop():
         connection.close()
 
 def hash_config(config):
-    config_string = ''.join([config.get(k, '') for k in ['PARCIGU', 'PARCIGC', 'PARCIGI', 'PARCIGP', 'PARCIGV']])
+    config_string = ''.join([config.get(k) or '' for k in ['PARCIGU', 'PARCIGC', 'PARCIGI', 'PARCIGP', 'PARCIGV', 'PARCIGE']])
     return hashlib.sha256(config_string.encode()).hexdigest()
 
 def monitor_config_changes(initial_hash):
@@ -373,10 +450,9 @@ def run():
 
     try:
         database = DatabaseVeolab()
-        database.open()
-        rb_config = None
-        if database.connection is not None:
-            rb_config = database.get_rabbit_config()
+        rb_config = wait_rabbit_config(database)
+        if stop_event.is_set():
+            return
 
         if rb_config and is_valid_rabbit_config(rb_config):
             credentials = pika.PlainCredentials(rb_config['PARCIGU'], rb_config['PARCIGC'])
@@ -388,13 +464,17 @@ def run():
                 heartbeat=30,
                 blocked_connection_timeout=300)
 
+            # Entorno de iGEO de estas conexiones (Veolab 3.2)
+            environment = DatabaseVeolab.config_environment(rb_config)
+
             # Iniciar monitor de cambios de configuración
             initial_hash = hash_config(rb_config)
             Thread(target=monitor_config_changes, args=(initial_hash,), daemon=True).start()
             
             # Inicia el escuchador para la cola analiticasRecibidas 
             database_receive = DatabaseVeolab()
-            database_receive.open()
+            database_receive.environment = environment
+            wait_rabbit_config(database_receive)      # Conecta, esperando si hace falta
             if database_receive.connection is not None:
                 connection_receive = connect_rabbit(conn_params, "analiticasRecibidas", database)
                 if connection_receive is not None:
@@ -402,11 +482,12 @@ def run():
                     channel_receive.add_on_cancel_callback(lambda method_frame: logging.warning(f"Canal analiticasRecibidas cancelado: {method_frame}"))
                     thread_receive = Thread(target=listener_receive, args=(channel_receive, database_receive))
                     thread_receive.start()
-                    notify_db(database, "OK", "Servicio conectado a RabbitMQ", rb_config.get('PARCIGV', ''))
+                    notify_db(database, "OK", "Servicio conectado a RabbitMQ", (rb_config.get('PARCIGV') or '') + {'P': ' (producción)', 'T': ' (pruebas)'}.get(environment, ''))
 
             # Inicia el escuchador para la cola resultadoAnaliticasRealizadas
             database_perform = DatabaseVeolab()
-            database_perform.open()
+            database_perform.environment = environment
+            wait_rabbit_config(database_perform)      # Conecta, esperando si hace falta
             if database_perform.connection is not None:
                 connection_perform = connect_rabbit(conn_params, "resultadoAnaliticasRealizadas", database)
                 if connection_perform is not None:

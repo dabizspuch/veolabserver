@@ -12,6 +12,30 @@ from html import unescape
 IGEO_MAPPING_CODES = ('codigoDelegacion', 'codigoGrupoObjetoAnalisis', 'codigoObjetoAnalisis')
 
 
+# Errores de MySQL ajenos al mensaje, que se arreglan esperando: sin conexión, servidor parándose o saturado, disco lleno,
+# solo lectura por mantenimiento, bloqueos e interbloqueos
+MYSQL_TEMPORARY_ERRORS = {
+    1021, 1040, 1042, 1043, 1053, 1114, 1158, 1159, 1160, 1161, 1203, 1205, 1213, 1226, 1290, 1836,
+    2002, 2003, 2005, 2006, 2013, 2055
+}
+
+
+class DatabaseUnavailable(Exception):
+    # La base de datos no responde: el mensaje de iGEO no se ha podido tratar y hay que repetirlo, no descartarlo
+    pass
+
+
+def is_unavailable(error):
+    # ¿El error es de la base de datos y pasajero, y no del mensaje?
+    if isinstance(error, DatabaseUnavailable):
+        return True
+    if not isinstance(error, pymysql.Error):
+        return False
+    codigo = error.args[0] if error.args else None
+    # Con la conexión ya cerrada, pymysql da InterfaceError(0, '')
+    return codigo in MYSQL_TEMPORARY_ERRORS or (isinstance(error, pymysql.err.InterfaceError) and codigo == 0)
+
+
 def normalize_igeo_codes(payload):
     # iGEO a veces manda los códigos con entidades HTML (p.ej. "TORR-F&amp;Q" en vez
     # de "TORR-F&Q"), y así no coinciden con el mapeo del laboratorio. Se deshace el
@@ -29,6 +53,20 @@ def normalize_igeo_codes(payload):
     return payload
 
 
+def split_references(text):
+    # Códigos de iGEO de un mapeo (SYCCREF, TYCCREF): lista separada por comas o por punto y coma, con posibles
+    # espacios junto al separador y entidades HTML. Los espacios interiores forman parte del código («OTR-ae 22»)
+    return [code.strip() for code in unescape(text or "").replace(';', ',').split(',') if code.strip()]
+
+
+def sql_references(column):
+    # La misma lectura de la lista en SQL, para compararla con FIND_IN_SET. «&amp;» va antes que el punto y coma
+    sql = f"REPLACE(REPLACE({column}, '&amp;', '&'), ';', ',')"
+    for space in (', ', ', ', ' ,', ' ,'):
+        sql = f"REPLACE({sql}, '{space}', ',')"
+    return f"TRIM({sql})"
+
+
 class DatabaseVeolab (object):
     """
     Esta clase permite conectarse a la base de datos de Veolab y realizar
@@ -44,30 +82,39 @@ class DatabaseVeolab (object):
         self._version_cache = None  # (¿Veolab 3?, momento de la lectura) para las notificaciones
         self._notif_cache = None  # (¿activadas en LABCON.CONBIGE?, momento de la lectura)
         self._sol_cache = None  # (¿las tomas entran como solicitudes? (ACCPAR.PARBIGS), momento de la lectura)
+        self._rejected_cache = None  # (¿el Veolab autorizado conoce el estado «rechazado»?, momento de la lectura)
+        self.environment = None  # Entorno de iGEO de la conexión (P producción, T pruebas); None: sin separar (antes de la 3.2)
+        self.client_warning = None  # Aviso de la última búsqueda de cliente (get_client), si no fue segura
+
+    def connect(self):
+        # Conecta a MySQL y crea el cursor. Si no se puede, la conexión queda a None y se lanza el error
+        self.connection = None
+        self.cursor = None
+        db_config = DatabaseConfig()
+        db_config.read_config()
+        self.connection = pymysql.connect(host=db_config.host,
+                                    port=int(db_config.port), 
+                                    user=db_config.user,
+                                    password=db_config.passwd,
+                                    database=db_config.database,
+                                    cursorclass=pymysql.cursors.DictCursor,
+                                    connect_timeout=20)
+        self.cursor = self.connection.cursor()
 
     def open(self):
         # Conecta a la base de datos, prepara el cursor y carga la configuración
         try:
-            # Conecta a MySQL
-            db_config = DatabaseConfig()
-            db_config.read_config()
-            self.connection = pymysql.connect(host=db_config.host,
-                                        port=int(db_config.port), 
-                                        user=db_config.user,
-                                        password=db_config.passwd,
-                                        database=db_config.database,
-                                        cursorclass=pymysql.cursors.DictCursor,
-                                        connect_timeout=20)
-            # Crea el cursor
-            self.cursor = self.connection.cursor()
+            self.connect()
             # Lee la configuración de serie y delegación
             self.refresh_serial()
 
         except pymysql.Error as e:
+            logging.error(f"Error al establecer la conexión con la base de datos: {e}")
             if self.connection is not None:
-                self.logdb("ERROR", "Error al establecer la conexión con la base de datos:", e, True)
-            else:
-                print ("Error al establecer la conexión con la base de datos:", e)
+                try:
+                    self.logdb("ERROR", "Error al establecer la conexión con la base de datos:", e, True)
+                except pymysql.Error:
+                    pass
 
     def close(self):
         # Desconecta la base de datos
@@ -84,7 +131,12 @@ class DatabaseVeolab (object):
             self.connection.ping(reconnect=True)
         except pymysql.Error as e:
             logging.warning(f"Conexión perdida. Reintentando... {e}")
-            self.open()
+            try:
+                self.connect()
+            except pymysql.Error as error:
+                # Sea cual sea la causa, sin conexión no se puede tratar el mensaje
+                raise DatabaseUnavailable(str(error)) from error
+            self.refresh_serial()
 
     def column_exists(self, table, column):
         # Comprueba (cacheado) si una columna existe. Sirve para campos opcionales
@@ -102,6 +154,8 @@ class DatabaseVeolab (object):
                 )
                 self._col_cache[key] = (self.cursor.fetchone() is not None, time.time())
             except pymysql.Error as e:
+                if is_unavailable(e):
+                    raise       # No saber si existe no es lo mismo que no existir
                 logging.warning(f"No se pudo comprobar la existencia de {table}.{column}: {e}")
                 return False
         return self._col_cache[key][0]
@@ -118,7 +172,7 @@ class DatabaseVeolab (object):
         if row is None:
             return
         self.division = row['PARCIGD'] if row['PARCIGD'] is not None else ""
-        self.serial = row['PARCIGS'] if row['PARCIGS'] is not None else ""
+        self.serial = self.environment_serial(row['PARCIGS']) or ""
         if self.serial == "":
             self.cursor.execute(
                 "SELECT CLTCSER FROM ACCCLT WHERE DEL3COD = %s AND CLTCTAB = 'LABOPE' AND CLTBPRE = 'T'",
@@ -129,15 +183,55 @@ class DatabaseVeolab (object):
                 self.serial = row['CLTCSER'] if row['CLTCSER'] is not None else ""
 
     def get_rabbit_config(self):
-        query = "SELECT PARCIGI, PARCIGP, PARCIGV, PARCIGU, PARCIGC, PARNSEC FROM ACCPAR WHERE PAR1COD = 1;"
+        # PARCIGE (Veolab 3.2) es el entorno activo; los demás campos son los de su conexión
+        entorno = ", PARCIGE" if self.column_exists('ACCPAR', 'PARCIGE') else ""
+        query = f"SELECT PARCIGI, PARCIGP, PARCIGV, PARCIGU, PARCIGC, PARNSEC{entorno} FROM ACCPAR WHERE PAR1COD = 1;"
         self.cursor.execute(query)
         row = self.cursor.fetchone()
         return row
+
+    @staticmethod
+    def config_environment(rb_config):
+        # Entorno de una configuración: P producción o T pruebas. None si la base de datos aún no los separa. Sin elegir
+        # en Veolab, se deduce del servidor, como la conversión a la 3.2
+        if not rb_config or 'PARCIGE' not in rb_config:
+            return None
+        if rb_config['PARCIGE'] in ('P', 'T'):
+            return rb_config['PARCIGE']
+        return 'T' if ".pre." in (rb_config.get('PARCIGI') or "").lower() else 'P'
+
+    def environment_condition(self, column, strict=False):
+        # Condición SQL para no mezclar operaciones o solicitudes de un entorno con las del otro. Las que no tienen
+        # entorno son anteriores a la 3.2: al buscarlas valen en los dos; con strict (enviar informes, bajas), solo
+        # cuentan como de producción
+        # Con entorno, la columna existe (la conversión la crea antes que ACCPAR.PARCIGE). No se comprueba: un fallo al
+        # hacerlo quitaría la condición y los informes saldrían sin separar
+        if self.environment is None:
+            return ""
+        if self.environment == 'T' and strict:
+            return f" AND {column} = 'T'"
+        return f" AND ({column} = '{'T' if self.environment == 'T' else 'P'}' OR {column} = '' OR {column} IS NULL)"
+
+    def environment_serial(self, serial):
+        # Serie del entorno de esta conexión. Si en Veolab se acaba de cambiar de entorno y el servicio aún no se ha
+        # reiniciado, la de ACCPAR ya es la del otro
+        if self.environment is None:
+            return serial
+        self.cursor.execute("SELECT PARCIGE FROM ACCPAR WHERE PAR1COD = 1")
+        activo = (self.cursor.fetchone() or {}).get('PARCIGE')
+        if not activo or activo == self.environment:
+            return serial
+        self.cursor.execute("SELECT ENTCSER FROM IGEENT WHERE ENT1COD = %s", (self.environment,))
+        row = self.cursor.fetchone()
+        return serial if row is None else row['ENTCSER']
 
     def is_pre_environment(self):
         # Distingue PRE de PRO por el host de RabbitMQ configurado en ACCPAR
         # (p.ej. pdi.pre.igeoapp.com en PRE vs pdi.igeoapp.com en PRO). Solo
         # cambia esta cuenta/conexion entre entornos, no la BD de Veolab.
+        # Desde la 3.2 el entorno se elige en Veolab
+        if self.environment is not None:
+            return self.environment == 'T'
         rb_config = self.get_rabbit_config()
         host = (rb_config or {}).get('PARCIGI') or ""
         return ".pre." in host.lower()
@@ -205,6 +299,12 @@ class DatabaseVeolab (object):
         self.connection.commit()
         return next_key
 
+    def end_transaction(self):
+        # Cierra la transacción abierta por las consultas. En REPEATABLE READ sin autocommit, un SELECT posterior al
+        # último commit deja fijada una foto de la base: el mensaje siguiente leería la configuración (serie,
+        # delegación, solicitudes) y las operaciones tal como estaban entonces, aunque hayan pasado horas
+        self.rollback()
+
     def rollback(self):
         # Deshace lo que haya quedado a medias del mensaje en curso (p. ej. un alta que falla entre un INSERT y el
         # siguiente). Sin esto, el registro del error en IGELOG, que confirma la transacción, lo dejaría grabado:
@@ -245,6 +345,9 @@ class DatabaseVeolab (object):
             logging.error(f"Error al registrar en log de base de datos: {e}")
             logging.error(f"Intento de insertar: {val}")
             logging.error(traceback.format_exc())            
+            # Un interbloqueo deshace toda la transacción: si se sigue, se confirmaría un alta que ya no está
+            if is_unavailable(e):
+                raise
 
 
     # Notificación de Veolab para los errores al recibir muestras (ACCNOT.NOTCTIP = 'G').
@@ -265,8 +368,10 @@ class DatabaseVeolab (object):
                 row = self.cursor.fetchone()
                 version = ((row or {}).get('PARCVBD') or "").strip()
                 soporta = int(version.split('.')[0]) >= 3
-            except Exception:
-                # Ante cualquier duda (sin conexión, versión ilegible...) se comporta como 2.x
+            except Exception as e:
+                if is_unavailable(e):
+                    raise       # Se repetirá: no se da por 2.x durante una hora
+                # Ante cualquier duda (versión ilegible...) se comporta como 2.x
                 soporta = False
             self._version_cache = (soporta, ahora)
         return self._version_cache[0]
@@ -360,7 +465,10 @@ class DatabaseVeolab (object):
         # Obtiene el código del cliente según Veolab. Si el mismo Id. iGEO
         # (CLICIGC) está repetido en varios clientes, se desambigua por
         # CLICSUB (código de delegación, opcional) cuando el mensaje trae
-        # codigoDelegacion y ese cliente tiene CLICSUB informado.
+        # codigoDelegacion y ese cliente tiene CLICSUB informado. Si hay varios y
+        # ninguno casa, se usa el primero, como siempre, pero client_warning lleva el
+        # aviso: la muestra puede haber quedado en el cliente equivocado.
+        self.client_warning = None
         has_clicsub = self.column_exists('SINCLI', 'CLICSUB')
         if has_clicsub:
             query = "SELECT DEL3COD, CLI1COD, CLICSUB FROM SINCLI WHERE CLICIGC = %s"
@@ -375,7 +483,25 @@ class DatabaseVeolab (object):
                 if row['CLICSUB'] and row['CLICSUB'] == codigo_delegacion:
                     return row['DEL3COD'], row['CLI1COD']
         row = rows[0]
+        if len(rows) > 1:
+            motivo = f"delegación {codigo_delegacion} sin asignar a ninguno" if codigo_delegacion \
+                else "el mensaje no trae delegación"
+            self.client_warning = (f"Cliente dudoso (SINCLI.CLICSUB): {len(rows)} clientes con el Id. {client_igeo} y "
+                                   f"{motivo}; se ha usado {row['CLI1COD']}")
         return row['DEL3COD'], row['CLI1COD']
+
+    def describe_client(self, client_igeo, payload, div_client, cod_client):
+        # Empresa y delegación de iGEO de una muestra y, si se conoce, su cliente en Veolab, para los avisos
+        texto = f"Empresa iGEO {client_igeo}"
+        if payload.get('codigoDelegacion'):
+            texto += f", delegación {payload['codigoDelegacion']}"
+        if cod_client != "":
+            self.cursor.execute("SELECT CLICNOM FROM SINCLI WHERE DEL3COD = %s AND CLI1COD = %s", (div_client, cod_client))
+            nombre = (self.cursor.fetchone() or {}).get('CLICNOM') or ""
+            texto += f": {cod_client} {nombre}".rstrip()
+            if self.client_warning:
+                texto += " (dudoso)"
+        return texto
 
     def get_service(self, service_igeo, div_client, cod_client):
         # Obtiene datos del servicio buscando por el mapeo de cliente. Aplica el
@@ -383,14 +509,18 @@ class DatabaseVeolab (object):
         # (FAC_ObtenerPrecioServicio): si el cliente no tiene precio/descuento
         # propio, usa el del servicio. También devuelve la normativa del
         # servicio (LABSER.NOR2DEL/NOR2COD) para resolver la leyenda RESCNOR.
-        query = """
+        # SYCCREF admite varios códigos de grupo (sql_references), como TYCCREF en las
+        # técnicas; si el código coincide entero con el de un servicio, ese tiene preferencia.
+        query = f"""
             SELECT LABSER.DEL3COD, LABSER.SER1COD, LABSER.SERNPRE, LABSER.SERCDTO, LABSER.TIO2DEL, LABSER.TIO2COD, LABSER.MAT2DEL, LABSER.MAT2COD,
                 LABSER.NOR2DEL, LABSER.NOR2COD, LABSYC.SYCNPRE, LABSYC.SYCCDTO
             FROM LABSYC
             LEFT JOIN LABSER ON (LABSYC.SER3DEL = LABSER.DEL3COD AND LABSYC.SER3COD = LABSER.SER1COD)
-            WHERE LABSYC.SYCCREF = %s AND LABSYC.CLI3DEL = %s AND LABSYC.CLI3COD = %s
+            WHERE (LABSYC.SYCCREF = %s OR FIND_IN_SET(%s, {sql_references('LABSYC.SYCCREF')}) > 0)
+                AND LABSYC.CLI3DEL = %s AND LABSYC.CLI3COD = %s
+            ORDER BY (LABSYC.SYCCREF = %s) DESC, LABSYC.SER3DEL, LABSYC.SER3COD
         """
-        self.cursor.execute(query, (service_igeo, div_client, cod_client))
+        self.cursor.execute(query, (service_igeo, service_igeo, div_client, cod_client, service_igeo))
         row = self.cursor.fetchone()
         if row is not None:
             precio = row['SYCNPRE'] if row['SYCNPRE'] else row['SERNPRE']
@@ -416,7 +546,7 @@ class DatabaseVeolab (object):
         # (FAC_ObtenerPrecioTecnica), y resuelve RESCNOR igual que
         # AcumulaGrabarTecnicas: usa la leyenda de la normativa del servicio
         # (LABTYN.TYNCVAL) si existe, si no la genérica de la técnica (TECCNOR).
-        query = """
+        query = f"""
             SELECT LABTEC.DEL3COD, LABTEC.TEC1COD, LABTEC.TECCNOM, LABTEC.TECCNOI, LABTEC.TECBCUR, LABTEC.TECDACR, LABTEC.TECCPAR,
                 LABTEC.TECCABR, LABTEC.TECCCAS, LABTEC.TECNPRE, LABTEC.TECCDTO, LABTEC.TECCUNI, LABTEC.TECCLEY, LABTEC.TECCMET,
                 LABTEC.TECCMEA,
@@ -428,7 +558,7 @@ class DatabaseVeolab (object):
             LEFT JOIN LABTEC ON (LABTYC.TEC3DEL = LABTEC.DEL3COD AND LABTYC.TEC3COD = LABTEC.TEC1COD)
             LEFT JOIN LABTYN ON (LABTYN.TEC3DEL = LABTEC.DEL3COD AND LABTYN.TEC3COD = LABTEC.TEC1COD
                 AND LABTYN.NOR3DEL = %s AND LABTYN.NOR3COD = %s)
-            WHERE FIND_IN_SET(%s, LABTYC.TYCCREF) > 0
+            WHERE FIND_IN_SET(%s, {sql_references('LABTYC.TYCCREF')}) > 0
                 AND LABTYC.CLI3DEL = %s
                 AND LABTYC.CLI3COD = %s
         """
@@ -475,18 +605,53 @@ class DatabaseVeolab (object):
         else:
             return ""        
 
-    def get_operation(self, reference_op):
-        # Obtiene la clave completa de la primera operación con la referencia indicada
-        if reference_op != "" and reference_op is not None:
-            query = """
-                SELECT DEL3COD, OPE1SER, OPE1COD FROM LABOPE 
-                WHERE (OPECIGE = 'R' OR OPECIGE = 'E') AND OPECREF = %s
-            """
-            self.cursor.execute(query, (reference_op, ))
-            row = self.cursor.fetchone()
-            return row
-        else:
-            return None
+    def get_operations_to_delete(self, reference_op, client_igeo, codigo_delegacion=None, igeo_id=None):
+        # Operaciones de una toma que iGEO da de baja: por el id inmutable de iGEO (OPECIDG) y, solo si ninguna lo
+        # tiene, por referencia + cliente entre las que no guardaron id. Devuelve una lista (vacía si no hay)
+        columnas = "SELECT DEL3COD, OPE1SER, OPE1COD, OPENEST, OPECIGE FROM LABOPE "
+        entorno = self.environment_condition('LABOPE.OPECIGO', strict=True)
+        if igeo_id is not None and str(igeo_id).strip() != "":
+            self.cursor.execute(columnas + "WHERE OPECIDG = %s" + entorno, (igeo_id,))
+            rows = list(self.cursor.fetchall())
+            if rows:
+                return rows
+        if not reference_op:
+            return []
+        div_client, cod_client = self.get_client(client_igeo, codigo_delegacion)
+        self.cursor.execute(
+            columnas + "WHERE OPECREF = %s AND CLI2DEL = %s AND CLI2COD = %s "
+            "AND (OPECIDG IS NULL OR OPECIDG = 0) AND OPECIGE IN ('R', 'E', 'X')" + entorno,
+            (reference_op, div_client, cod_client)
+        )
+        return list(self.cursor.fetchall())
+
+    def get_report_group_code(self, row):
+        # Código del grupo de análisis para el informe: el que pidió iGEO (mensaje guardado en OPECJSO). El del
+        # mapeo (SYCCREF) puede ser una lista de códigos separados por comas, que iGEO no entendería
+        if self.column_exists('LABOPE', 'OPECJSO'):
+            self.cursor.execute(
+                "SELECT OPECJSO FROM LABOPE WHERE DEL3COD = %s AND OPE1SER = %s AND OPE1COD = %s",
+                (row['OPE1DEL'], row['OPE1SER'], row['OPE1COD'])
+            )
+            guardado = (self.cursor.fetchone() or {}).get('OPECJSO')
+            if guardado:
+                try:
+                    datos = normalize_igeo_codes(json.loads(guardado)['datos'])
+                    codigo = datos.get('codigoGrupoObjetoAnalisis')
+                    if not codigo:
+                        objetos = datos.get('objetosAnalisis') or []
+                        codigo = objetos[0].get('codigoGrupoObjetoAnalisis') if objetos else None
+                    if codigo:
+                        return codigo
+                except (ValueError, KeyError, TypeError, AttributeError) as e:
+                    logging.warning(f"No se pudo leer el grupo del mensaje de iGEO de {row['OPECREF']}: {e}")
+        codigos = split_references(row['SYCCREF'])
+        if not codigos:
+            return row['SYCCREF']
+        if len(codigos) > 1:
+            # Sin el mensaje no se sabe cuál de los códigos se pidió: va el primero, nunca la lista
+            logging.warning(f"Grupo de {row['OPECREF']} con varios códigos y sin mensaje de iGEO guardado: {row['SYCCREF']}")
+        return codigos[0]
 
     def get_report_document(self, division, serial, code_inf):
         # Obtiene el último PDF del informe que no está en la papelera. Veolab
@@ -551,6 +716,8 @@ class DatabaseVeolab (object):
                 AND LABOPE.CLI2COD = LABSYC.CLI3COD)
             WHERE LABOPE.OPECIGE = 'R' AND LABINF.INFDENV IS NOT NULL
         """
+        # Solo los del entorno de esta conexión: un informe nunca sale hacia el entorno del que no vino la toma
+        query += self.environment_condition('LABOPE.OPECIGO', strict=True)
         self.cursor.execute(query)
         rows = self.cursor.fetchall()
         include_pdf_json = self.is_pre_environment()
@@ -602,7 +769,7 @@ class DatabaseVeolab (object):
         report['datos']['lugarRecogidaMuestra'] = row['OPECLUR']
         report['datos']['temperatura'] = row['OPECTEM']
         report['datos']['tipoEnvase'] = row['OPECENV']
-        report['datos']['codigoGrupoObjetoAnalisis'] = row['SYCCREF']
+        report['datos']['codigoGrupoObjetoAnalisis'] = self.get_report_group_code(row)
         report['datos']['grupoObjetoAnalisis'] = row['SERCNOM']
         report['datos']['volumenMuestra'] = row['OPECCAN']
         report['datos']['transportista'] = row['OPECREC']
@@ -668,17 +835,102 @@ class DatabaseVeolab (object):
                 logging.warning(f"No se pudo guardar INFCJSO de la operación {row['OPECREF']}: {e}")
 
         report['cola'] = row['CLICCIG']
+        # Clave de la operación, para marcarla como enviada; como la cola, no forma parte del mensaje
+        report['operacion'] = (row['OPE1DEL'], row['OPE1SER'], row['OPE1COD'])
         return report
 
-    def mark_sample_sent(self, reference_op):
-        # Actualiza el estado de la operación a enviada a IGEO
-        query = "UPDATE LABOPE SET OPECIGE = 'E' WHERE OPECIGE = 'R' AND OPECREF = %s"
-        self.cursor.execute(query, (reference_op, ))    
+    def mark_sample_sent(self, operation):
+        # Actualiza a enviada a IGEO la operación del informe, por su clave: la referencia puede estar vacía o
+        # repetida y marcaría otras que aún no se han enviado
+        query = "UPDATE LABOPE SET OPECIGE = 'E' WHERE OPECIGE = 'R' AND DEL3COD = %s AND OPE1SER = %s AND OPE1COD = %s"
+        self.cursor.execute(query, tuple(operation))
 
-    def mark_sample_report(self, reference_op):
-        # Actualiza el estado de la operación a informe correctamente recibido por IGEO
-        query = "UPDATE LABOPE SET OPECIGE = 'I' WHERE OPECIGE = 'E' AND OPECREF = %s"
-        self.cursor.execute(query, (reference_op, ))    
+    def rejected_supported(self):
+        # El estado «rechazado» (OPECIGE = 'X') lo entiende Veolab desde la 3.1.1: antes, un informe corregido con ese
+        # estado no volvería a enviarse, así que en esas versiones se queda en enviado ('E'), como siempre.
+        # ACCPAR.PARCVAU es la versión autorizada en el laboratorio; se relee cada hora
+        ahora = time.time()
+        if self._rejected_cache is None or ahora - self._rejected_cache[1] > 3600:
+            soporta = False
+            try:
+                self.cursor.execute("SELECT PARCVAU FROM ACCPAR WHERE PAR1COD = 1")
+                version = ((self.cursor.fetchone() or {}).get('PARCVAU') or "").strip()
+                soporta = tuple(int(parte) for parte in version.split('.')) >= (3, 1, 1)
+            except Exception:
+                soporta = False
+            self._rejected_cache = (soporta, ahora)
+        return self._rejected_cache[0]
+
+    def get_reported_operations(self, reference_op, igeo_id=None):
+        # Operaciones con el informe enviado o rechazado a las que se refiere una respuesta de iGEO: por el id de iGEO
+        # o, si la respuesta no lo trae, por la referencia
+        if igeo_id:
+            condicion, valor = "OPECIDG = %s", igeo_id
+        elif reference_op:
+            condicion, valor = "OPECREF = %s", reference_op
+        else:
+            return []
+        self.cursor.execute(
+            f"SELECT DEL3COD, OPE1SER, OPE1COD, OPECREF, OPECIGE FROM LABOPE WHERE {condicion} AND OPECIGE IN ('E', 'X')"
+            + self.environment_condition('LABOPE.OPECIGO', strict=True),
+            (valor,)
+        )
+        return list(self.cursor.fetchall())
+
+    def set_report_state(self, row, state):
+        # Cambia el estado de iGEO de una operación si no ha cambiado desde que se leyó
+        self.cursor.execute(
+            "UPDATE LABOPE SET OPECIGE = %s WHERE DEL3COD = %s AND OPE1SER = %s AND OPE1COD = %s AND OPECIGE = %s",
+            (state, row['DEL3COD'], row['OPE1SER'], row['OPE1COD'], row['OPECIGE'])
+        )
+        return self.cursor.rowcount
+
+    def report_accepted(self, reference_op, igeo_id, message):
+        # iGEO ha aceptado el informe. El entorno de pruebas repite la confirmación cada minuto: si no cambia ninguna
+        # operación, no se anota otra vez en IGELOG
+        cambiadas = [row for row in self.get_reported_operations(reference_op, igeo_id) if self.set_report_state(row, 'I')]
+        if not cambiadas:
+            logging.info(f"Confirmación de iGEO sin cambios: {reference_op}")
+            return
+        self.logdb("OK", message, reference_op, True)
+        # Si antes se rechazó, el aviso ya no procede
+        if self.supports_notifications():
+            for row in cambiadas:
+                try:
+                    self.clear_reception_notifications(None, (row['DEL3COD'], row['OPE1SER'], row['OPE1COD']), True)
+                except Exception as e:
+                    logging.warning(f"No se pudieron quitar los avisos de {reference_op}: {e}")
+
+    def report_rejected(self, reference_op, igeo_id, message, errors):
+        # iGEO ha rechazado el informe: se marca la operación y se avisa a Recepción, con la muestra de que se trata
+        filas = self.get_reported_operations(reference_op, igeo_id)
+        if filas and all(row['OPECIGE'] == 'X' for row in filas):
+            logging.info(f"Rechazo de iGEO repetido: {reference_op or igeo_id}")
+            return
+        enviadas = [row for row in filas if row['OPECIGE'] == 'E']
+        if self.rejected_supported():
+            for row in enviadas:
+                self.set_report_state(row, 'X')
+        referencia = reference_op or (enviadas[0]['OPECREF'] if enviadas else "") or ""
+        muestra = referencia or (f"idEntidadIgeo={igeo_id}" if igeo_id else "muestra sin identificar")
+        self.logdb("ERROR", f"Informe rechazado por iGEO: {muestra}", f"{message} | {errors}", True)
+        texto = f"Informe rechazado por iGEO: {self.rejection_text(message, errors)}"
+        if enviadas:
+            for row in enviadas:
+                self.notify_reception_error(row['OPECREF'] or muestra, texto,
+                                            (row['DEL3COD'], row['OPE1SER'], row['OPE1COD']))
+        else:
+            self.notify_reception_error(muestra, texto)
+
+    @staticmethod
+    def rejection_text(message, errors):
+        # Motivo del rechazo en una frase, para el aviso: los textos de «errores» o, si no los hay, el mensaje
+        motivos = []
+        for error in errors if isinstance(errors, list) else [errors]:
+            motivo = error.get('error') if isinstance(error, dict) else error
+            if motivo:
+                motivos.append(str(motivo))
+        return "; ".join(motivos) or str(message or "sin motivo")
 
     def get_selfdefining(self, field):
         # Obtiene el autodefinible de Veolab para el campo de entrada que corresponda con la nomenclatura
@@ -736,6 +988,8 @@ class DatabaseVeolab (object):
         div_client, cod_client = self.get_client(client_id, payload.get('codigoDelegacion'))
         if div_client == "" and cod_client == "":
             errores_mapeo.append(f"Cliente sin mapear (SINCLI.CLICIGC): {client_id}")
+        elif self.client_warning:
+            errores_mapeo.append(self.client_warning)
 
         group_code = payload.get("codigoGrupoObjetoAnalisis")
 
@@ -748,12 +1002,16 @@ class DatabaseVeolab (object):
             # Sin grupo no hay servicio y la muestra no se crea. El error identifica la
             # muestra y su cliente para que el laboratorio pueda reclamar el reenvío: al
             # reenviarla, el UPDATE no la encontrará y la dará de alta completa.
+            # codigoCliente es el cliente final de iGEO: el del laboratorio es la empresa y su
+            # delegación, que van primero porque la notificación se corta a 255 caracteres.
             cliente = " ".join(
                 str(payload.get(campo)) for campo in ('codigoCliente', 'nombreCliente') if payload.get(campo)
             )
+            empresa = self.describe_client(client_id, payload, div_client, cod_client)
             raise ValueError(
                 "Muestra NO creada: grupo de análisis no informado (codigoGrupoObjetoAnalisis)"
-                + (f" | Cliente: {cliente}" if cliente else "")
+                + f" | {empresa}"
+                + (f" | Cliente final: {cliente}" if cliente else "")
             )
             
         (
@@ -888,6 +1146,10 @@ class DatabaseVeolab (object):
             igeo_id,
             "R"
         ]
+        # Entorno del que viene la toma (Veolab 3.2): el informe solo volverá a ese
+        if self.environment is not None:
+            columns.append("OPECIGO")
+            val.append(self.environment)
         # Guarda el JSON recibido si el usuario ha añadido la columna OPECJSO (opcional).
         # Se normaliza (indentado + CRLF) para que el visor de Veolab lo muestre bien.
         if raw_json is not None and self.column_exists('LABOPE', 'OPECJSO'):
@@ -969,11 +1231,10 @@ class DatabaseVeolab (object):
             self.notify_reception_error(ref, "Errores de mapeo: " + "; ".join(errores_mapeo),
                                         (self.division, self.serial, id_op))
 
-    def script_delete_sample(self, reference_op):
-        # Crea todos los registros necesarios para crear una muestra en Veolab
-        dic_val = self.get_operation (reference_op)        
-        if dic_val is not None:
-            val = list(dic_val.values())
+    def script_delete_sample(self, reference_op, operation):
+        # Borra la operación (delegación, serie y código) y todos sus registros
+        if operation is not None:
+            val = list(operation)
             query = "DELETE FROM LABCOR WHERE OPE3DEL = %s AND OPE3SER = %s AND OPE3COD = %s"
             self.cursor.execute(query, val)
             query = "DELETE FROM LABOYE WHERE OPE3DEL = %s AND OPE3SER = %s AND OPE3COD = %s"
@@ -999,6 +1260,8 @@ class DatabaseVeolab (object):
                 try:
                     self.clear_reception_notifications(None, tuple(val))
                 except Exception as e:
+                    if is_unavailable(e):
+                        raise       # La baja está en la misma transacción
                     logging.warning(f"No se pudieron quitar las notificaciones de {reference_op}: {e}")
 
     def sample_exists(self, reference_op, client_igeo, codigo_delegacion=None, igeo_id=None):
@@ -1016,7 +1279,8 @@ class DatabaseVeolab (object):
         # Devuelve dict (DEL3COD, OPE1SER, OPE1COD, OPENEST) o None.
         if igeo_id is not None and str(igeo_id).strip() != "":
             self.cursor.execute(
-                "SELECT DEL3COD, OPE1SER, OPE1COD, OPENEST FROM LABOPE WHERE OPECIDG = %s",
+                "SELECT DEL3COD, OPE1SER, OPE1COD, OPENEST FROM LABOPE WHERE OPECIDG = %s"
+                + self.environment_condition('LABOPE.OPECIGO'),
                 (igeo_id,)
             )
             row = self.cursor.fetchone()
@@ -1026,7 +1290,7 @@ class DatabaseVeolab (object):
         query = """
             SELECT DEL3COD, OPE1SER, OPE1COD, OPENEST FROM LABOPE
             WHERE OPECREF = %s AND CLI2DEL = %s AND CLI2COD = %s
-        """
+        """ + self.environment_condition('LABOPE.OPECIGO')
         self.cursor.execute(query, (reference_op, div_client, cod_client))
         return self.cursor.fetchone()
 
@@ -1056,6 +1320,8 @@ class DatabaseVeolab (object):
                         row = self.cursor.fetchone()
                         activas = row is not None and row.get('MODBACT') == 'T'
             except Exception as e:
+                if is_unavailable(e):
+                    raise       # Si no, la toma entraría como operación
                 logging.warning(f"No se pudo comprobar si las tomas entran como solicitudes: {e}")
                 activas = False
             self._sol_cache = (activas, ahora)
@@ -1067,7 +1333,7 @@ class DatabaseVeolab (object):
         # tampoco la hay, sin serie
         self.cursor.execute("SELECT PARCIGS FROM ACCPAR WHERE PAR1COD = 1")
         row = self.cursor.fetchone()
-        serie = ((row or {}).get('PARCIGS') or "").strip()
+        serie = (self.environment_serial((row or {}).get('PARCIGS')) or "").strip()
         if serie == "":
             self.cursor.execute(
                 "SELECT CLTCSER FROM ACCCLT WHERE DEL3COD = %s AND CLTCTAB = 'LABSOL' AND CLTBPRE = 'T'",
@@ -1107,16 +1373,17 @@ class DatabaseVeolab (object):
         # Solicitud de una toma: por el id inmutable de iGEO y, si no, por el código de la muestra (solo origen G).
         # Devuelve dict con la clave, el estado y si ya generó algo (operaciones, toma prevista o presupuesto)
         row = None
+        entorno = self.environment_condition('LABSOL.SOLCIGO')
         if igeo_id is not None and str(igeo_id).strip() != "":
             self.cursor.execute(
-                "SELECT DEL3COD, SOL1SER, SOL1COD, SOLCEST, PLO2COD, PRE2COD FROM LABSOL WHERE SOLCIDG = %s",
+                "SELECT DEL3COD, SOL1SER, SOL1COD, SOLCEST, PLO2COD, PRE2COD FROM LABSOL WHERE SOLCIDG = %s" + entorno,
                 (str(igeo_id)[:50],)
             )
             row = self.cursor.fetchone()
         if row is None and reference:
             self.cursor.execute(
                 "SELECT DEL3COD, SOL1SER, SOL1COD, SOLCEST, PLO2COD, PRE2COD FROM LABSOL "
-                "WHERE SOLCORI = 'G' AND SOLCREF = %s ORDER BY SOLTFEC DESC",
+                "WHERE SOLCORI = 'G' AND SOLCREF = %s" + entorno + " ORDER BY SOLTFEC DESC",
                 (str(reference)[:100],)
             )
             row = self.cursor.fetchone()
@@ -1139,6 +1406,8 @@ class DatabaseVeolab (object):
         div_client, cod_client = self.get_client(client_id, payload.get('codigoDelegacion'))
         if div_client == "" and cod_client == "":
             errores_mapeo.append(f"Cliente sin mapear (SINCLI.CLICIGC): {client_id}")
+        elif self.client_warning:
+            errores_mapeo.append(self.client_warning)
 
         group_code = payload.get("codigoGrupoObjetoAnalisis")
         if not group_code:
@@ -1209,6 +1478,12 @@ class DatabaseVeolab (object):
                  div_op_type if cod_op_type else None, cod_op_type or None,
                  div_matrix if cod_matrix else None, cod_matrix or None, div_tar, cod_tar)
             )
+            # Entorno del que viene la toma (Veolab 3.2): pasa a la operación al generarla
+            if self.environment is not None:
+                self.cursor.execute(
+                    "UPDATE LABSOL SET SOLCIGO = %s WHERE DEL3COD = %s AND SOL1SER = %s AND SOL1COD = %s",
+                    (self.environment, division, serial, code)
+                )
         else:
             division, serial, code = existing['DEL3COD'], existing['SOL1SER'], existing['SOL1COD']
             self.cursor.execute(
@@ -1473,9 +1748,27 @@ class DatabaseVeolab (object):
         self.logdb("UPDATE", f"Muestra actualizada: {payload['codigoMuestra']}", "")
         self.connection.commit()
 
-    def delete_sample(self, payload):
-        # Borra de la base de datos la muestra de entrada
+    def delete_sample(self, payload, client_id, igeo_id=None):
+        # Borra de la base de datos la muestra de entrada, solo si sigue registrada (OPENEST = 0), igual que las
+        # modificaciones: con trabajo o resultados del laboratorio, o con varias operaciones de la misma toma, no
+        # se borra nada y se avisa a Recepción
         self.ensure_connection()
-        self.script_delete_sample(payload['codigoMuestra'])
-        self.logdb("DELETE", f"Muestra eliminada: {payload['codigoMuestra']}", "")
+        referencia = payload['codigoMuestra']
+        operaciones = self.get_operations_to_delete(referencia, client_id, payload.get('codigoDelegacion'), igeo_id)
+        if not operaciones:
+            self.logdb("WARNING", f"DELETE ignorado, muestra inexistente: {referencia}", f"idEntidadIgeo={igeo_id}", True)
+            return
+        motivo = None
+        if len(operaciones) > 1:
+            motivo = "hay varias operaciones de la misma toma"
+        elif str(operaciones[0]['OPENEST'] or 0) != "0" or operaciones[0]['OPECIGE'] not in ('R', 'E', 'X'):
+            motivo = "la muestra ya no está en estado registrada"
+        op = operaciones[0]
+        clave = (op['DEL3COD'], op['OPE1SER'], op['OPE1COD'])
+        if motivo is not None:
+            self.logdb("WARNING", f"DELETE no aplicado, {motivo}: {referencia}", f"idEntidadIgeo={igeo_id}", True)
+            self.notify_reception_error(referencia, f"Eliminada en iGEO, pero no en Veolab: {motivo}", clave)
+            return
+        self.script_delete_sample(referencia, clave)
+        self.logdb("DELETE", f"Muestra eliminada: {referencia}", "")
         self.connection.commit()
