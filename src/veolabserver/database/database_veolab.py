@@ -1501,12 +1501,8 @@ class DatabaseVeolab (object):
         row['generada'] = self.cursor.fetchone()['n'] > 0 or row['PLO2COD'] is not None or row['PRE2COD'] is not None
         return row
 
-    def script_create_request(self, payload, client_id, igeo_id, raw_json=None, existing=None):
-        # Crea (o, con existing, reescribe) la solicitud de una toma: una línea de servicio por el grupo de análisis,
-        # una línea de técnica por parámetro (con su código de iGEO, para el informe de vuelta), una muestra con el
-        # código de iGEO como identificación y los otrosParametros que son campos de Veolab. Lo que no se resuelve
-        # queda con su código de iGEO y la solicitud marcada (SOLBMAP) para resolverlo en Veolab.
-        # Devuelve (delegación, serie, código, texto del aviso, errores de mapeo)
+    def resolve_request(self, payload, client_id, raw_json=None):
+        # Cliente, servicio y técnicas de una toma según el catálogo de Veolab, con los errores de mapeo. No escribe nada
         errores_mapeo = []
         div_client, cod_client = self.get_client(client_id, payload.get('codigoDelegacion'))
         if div_client == "" and cod_client == "":
@@ -1566,6 +1562,33 @@ class DatabaseVeolab (object):
         referencia = payload['codigoMuestra']
         descripcion = payload.get('muestra') or nombre_servicio or group_code
         json_texto = self.json_for_viewer(raw_json) if raw_json is not None else None
+
+        return {
+            'errores': errores_mapeo, 'div_client': div_client, 'cod_client': cod_client, 'nombre_cliente': nombre_cliente,
+            'group_code': group_code, 'div_service': div_service, 'cod_service': cod_service, 'prize': prize,
+            'discount': discount, 'div_op_type': div_op_type, 'cod_op_type': cod_op_type, 'div_matrix': div_matrix,
+            'cod_matrix': cod_matrix, 'nombre_servicio': nombre_servicio, 'div_tar': div_tar, 'cod_tar': cod_tar,
+            'lineas_tecnica': lineas_tecnica, 'fecha_toma': fecha_toma, 'referencia': referencia,
+            'descripcion': descripcion, 'json_texto': json_texto,
+        }
+
+    def script_create_request(self, payload, client_id, igeo_id, raw_json=None, existing=None):
+        # Crea (o, con existing, reescribe) la solicitud de una toma: una línea de servicio por el grupo de análisis,
+        # una línea de técnica por parámetro (con su código de iGEO, para el informe de vuelta), una muestra con el
+        # código de iGEO como identificación y los otrosParametros que son campos de Veolab. Lo que no se resuelve
+        # queda con su código de iGEO y la solicitud marcada (SOLBMAP) para resolverlo en Veolab.
+        # Es el modo de las bases sin LABSOM.SOMCIDG (anteriores a la 3.2): una solicitud por toma. Con ella, place_sample
+        # Devuelve (delegación, serie, código, texto del aviso, errores de mapeo)
+        datos = self.resolve_request(payload, client_id, raw_json)
+        errores_mapeo = datos['errores']
+        div_client, cod_client, nombre_cliente = datos['div_client'], datos['cod_client'], datos['nombre_cliente']
+        group_code, div_service, cod_service = datos['group_code'], datos['div_service'], datos['cod_service']
+        prize, discount, nombre_servicio = datos['prize'], datos['discount'], datos['nombre_servicio']
+        div_op_type, cod_op_type = datos['div_op_type'], datos['cod_op_type']
+        div_matrix, cod_matrix = datos['div_matrix'], datos['cod_matrix']
+        div_tar, cod_tar, lineas_tecnica = datos['div_tar'], datos['cod_tar'], datos['lineas_tecnica']
+        fecha_toma, referencia = datos['fecha_toma'], datos['referencia']
+        descripcion, json_texto = datos['descripcion'], datos['json_texto']
 
         if existing is None:
             division = self.division
@@ -1649,6 +1672,441 @@ class DatabaseVeolab (object):
         texto = f"{nombre_cliente}: {descripcion}"[:255]
         return division, serial, code, texto, errores_mapeo
 
+    # ------------------------------------------------------------------ Tomas agrupadas en una solicitud (Veolab 3.2)
+    # Las tomas del mismo cliente con la misma orden de trabajo de iGEO (numeroOrdenDeTrabajo) entran en una sola solicitud
+    # mientras siga pendiente y no haya generado nada; si no, se abre otra. Sin orden, una solicitud por toma. Los datos de
+    # iGEO van en cada muestra (LABSOM.SOMCIDG, SOMCJSO...) y las líneas (LABLSO) se comparten: una por servicio, con las
+    # muestras que lo piden como cantidad, y una por técnica; SOMCLIN dice qué líneas de técnica son de cada muestra.
+    # Las solicitudes anteriores a la 3.2 (sin SOMCIDG) siguen el modo de una por toma.
+    LINEAS_ELIMINADA = 'X'      # SOMCLIN de una muestra dada de baja en iGEO
+    MINUTOS_TANDA = 10      # Tomas añadidas a una solicitud en este tiempo desde el último aviso: no se avisa otra vez
+    CLAVE_SOL = "SOL3DEL = %s AND SOL3SER = %s AND SOL3COD = %s"
+    CLAVE_CAB = "DEL3COD = %s AND SOL1SER = %s AND SOL1COD = %s"
+
+    def grouping_enabled(self):
+        return self.column_exists('LABSOM', 'SOMCIDG')
+
+    @staticmethod
+    def work_order(payload):
+        return str(payload.get('numeroOrdenDeTrabajo') or "").strip()[:50]
+
+    def find_request_sample(self, reference, igeo_id=None):
+        # Muestra de una toma en su solicitud, por el id inmutable de iGEO y, si no, por su código. La más reciente: una
+        # solicitud rechazada conserva las tomas que el cliente corrigió después, pero sin su id
+        # Es lo primero de cada mensaje: sin una lectura anterior abierta, que ocultaría lo que se haya hecho en Veolab
+        self.connection.commit()
+        consulta = (
+            "SELECT LABSOL.DEL3COD, LABSOL.SOL1SER, LABSOL.SOL1COD, LABSOL.SOLCEST, LABSOL.SOLCOTR, LABSOL.CLI2DEL, "
+            "LABSOL.CLI2COD, LABSOL.PLO2COD, LABSOL.PRE2COD, LABSOM.SOM1COD, LABSOM.OPE2COD, LABSOM.SOMBDES FROM LABSOM "
+            "INNER JOIN LABSOL ON (LABSOM.SOL3DEL = LABSOL.DEL3COD AND LABSOM.SOL3SER = LABSOL.SOL1SER "
+            "AND LABSOM.SOL3COD = LABSOL.SOL1COD) WHERE LABSOL.SOLCORI = 'G' AND {}"
+            + self.environment_condition('LABSOL.SOLCIGO')
+            + " ORDER BY LABSOL.SOLTFEC DESC, LABSOL.SOL1COD DESC LIMIT 1"
+        )
+        row = None
+        if igeo_id is not None and str(igeo_id).strip() != "":
+            self.cursor.execute(consulta.format("LABSOM.SOMCIDG = %s"), (str(igeo_id)[:50],))
+            row = self.cursor.fetchone()
+        if row is None and reference:
+            # Con id en el mensaje, el código solo vale para las que no tienen el suyo: con otro id es otra toma
+            con_id = igeo_id is not None and str(igeo_id).strip() != ""
+            sin_id = "LABSOM.SOMCIDG = ''" if con_id else "LABSOM.SOMCIDG IS NOT NULL"
+            self.cursor.execute(consulta.format("LABSOM.SOMCIDE = %s AND " + sin_id), (str(reference)[:100],))
+            row = self.cursor.fetchone()
+        return row
+
+    def lock_request(self, key):
+        # Bloquea la solicitud hasta el commit (Veolab hace lo mismo al grabarla): nadie la decide ni la graba entretanto.
+        # Las lecturas que siguen van con FOR UPDATE para ver lo último, no la instantánea de la transacción
+        self.cursor.execute(
+            "SELECT SOLCEST, SOLBMAP, SOLCOTR, CLI2DEL, CLI2COD, PLO2COD, PRE2COD FROM LABSOL WHERE " + self.CLAVE_CAB
+            + " FOR UPDATE", key
+        )
+        return self.cursor.fetchone()
+
+    def request_samples(self, key):
+        self.cursor.execute(
+            "SELECT SOM1COD, LSO2COD, SOMCLIN, SOMBDES, OPE2COD FROM LABSOM WHERE " + self.CLAVE_SOL + " FOR UPDATE", key
+        )
+        return list(self.cursor.fetchall())
+
+    def request_lines(self, key):
+        self.cursor.execute(
+            "SELECT LSO1COD, LSOCTIP, SER2DEL, SER2COD, TEC2DEL, TEC2COD, LSOCREF, LSONCAN FROM LABLSO WHERE "
+            + self.CLAVE_SOL + " ORDER BY LSO1COD FOR UPDATE", key
+        )
+        return list(self.cursor.fetchall())
+
+    def find_open_request(self, order, div_client, cod_client):
+        # Solicitud abierta de la orden de trabajo y el cliente, ya bloqueada, o None
+        if order == "":
+            return None
+        self.cursor.execute(
+            "SELECT DEL3COD, SOL1SER, SOL1COD FROM LABSOL WHERE SOLCOTR = %s AND SOLCORI = 'G' AND SOLCEST = 'P' "
+            "AND COALESCE(CLI2DEL, '') = %s AND COALESCE(CLI2COD, '') = %s"
+            + self.environment_condition('LABSOL.SOLCIGO') + " ORDER BY SOLTFEC DESC, SOL1COD DESC",
+            (order, div_client or "", cod_client or "")
+        )
+        for row in self.cursor.fetchall():
+            key = (row['DEL3COD'], row['SOL1SER'], row['SOL1COD'])
+            cabecera = self.lock_request(key)
+            if cabecera is not None and cabecera['SOLCEST'] == 'P' and cabecera['PLO2COD'] is None \
+                    and cabecera['PRE2COD'] is None and all(m['OPE2COD'] is None for m in self.request_samples(key)):
+                return key
+        return None
+
+    def script_create_header(self, payload, datos, order):
+        # Cabecera de una solicitud nueva, sin muestras. Lo de cada toma (lugar, observaciones, tipo, matriz) no va aquí
+        division = self.division
+        serial = self.request_serial()
+        code = self.next_request_key(serial)
+        con_cliente = datos['cod_client'] != ""
+        self.cursor.execute(
+            "INSERT INTO LABSOL (DEL3COD, SOL1SER, SOL1COD, SOLTFEC, SOLCORI, SOLCEST, SOLCREF, SOLCDES, SOLCTOM, SOLBPRE, "
+            "SOLBURG, SOLBMAP, SOLCOTR, CLI2DEL, CLI2COD, TAR2DEL, TAR2COD) VALUES (%s, %s, %s, NOW(), 'G', 'P', %s, %s, 'C', "
+            "'F', 'F', 'F', %s, %s, %s, %s, %s)",
+            (division, serial, code, str(order or datos['referencia'])[:100],
+             str((order and payload.get('nombreCliente')) or datos['descripcion'] or "")[:255], order or None,
+             datos['div_client'] if con_cliente else None, datos['cod_client'] or None, datos['div_tar'], datos['cod_tar'])
+        )
+        if self.environment is not None:
+            self.cursor.execute("UPDATE LABSOL SET SOLCIGO = %s WHERE " + self.CLAVE_CAB,
+                                (self.environment, division, serial, code))
+        return division, serial, code
+
+    def script_write_sample(self, key, payload, datos, igeo_id, number=None):
+        # Escribe la toma en la solicitud (number: su muestra, si ya está), con sus líneas de servicio y de técnicas. Lo que
+        # iGEO manda sin equivalencia sigue a la línea que ya tenga ese código, también si en Veolab se le asignó algo del
+        # catálogo. Devuelve los errores de mapeo que no estaban ya en la solicitud
+        lineas = self.request_lines(key)
+        muestras = self.request_samples(key)
+        anterior = next((m for m in muestras if m['SOM1COD'] == number), None)
+        siguiente = max([linea['LSO1COD'] for linea in lineas], default=0) + 1
+        nuevos = []
+
+        # Servicio
+        grupo = str(datos['group_code'])[:50] if datos['group_code'] else None
+        servicios = [linea for linea in lineas if linea['LSOCTIP'] != 'T']
+        if datos['cod_service'] != "":
+            linea = next((x for x in servicios if x['SER2COD'] == datos['cod_service']
+                          and (x['SER2DEL'] or "") == (datos['div_service'] or "")), None)
+        else:
+            linea = next((x for x in servicios if (x['LSOCREF'] or None) == grupo and (grupo or not x['SER2COD'])), None)
+        if linea is None:
+            linea_servicio = siguiente
+            siguiente += 1
+            con_servicio = datos['cod_service'] != ""
+            self.cursor.execute(
+                "INSERT INTO LABLSO (SOL3DEL, SOL3SER, SOL3COD, LSO1COD, LSOCTIP, SER2DEL, SER2COD, LSOCREF, LSOCDES, "
+                "LSONCAN, LSONPRE, LSOCDTO) VALUES (%s, %s, %s, %s, 'S', %s, %s, %s, %s, 0, %s, %s)",
+                key + (linea_servicio, datos['div_service'] if con_servicio else None, datos['cod_service'] or None, grupo,
+                       str(datos['nombre_servicio'] or payload.get('grupoObjetoAnalisis') or grupo
+                           or "Sin grupo de análisis")[:255], datos['prize'] or 0, datos['discount'] or None)
+            )
+            nuevos += [e for e in datos['errores'] if e.startswith("Grupo")]
+        else:
+            linea_servicio = linea['LSO1COD']
+
+        # Técnicas: la misma línea para todas las tomas que piden ese código
+        propias = []
+        for div_tec, cod_tec, codigo, nombre in datos['lineas_tecnica']:
+            referencia = str(codigo)[:50] if codigo else None
+            candidatas = [x for x in lineas if x['LSOCTIP'] == 'T' and (x['LSOCREF'] or None) == referencia]
+            if cod_tec is not None:
+                linea = next((x for x in candidatas if x['TEC2COD'] == cod_tec and (x['TEC2DEL'] or "") == (div_tec or "")), None)
+            else:
+                linea = candidatas[0] if candidatas and referencia else None
+            if linea is None:
+                linea = {'LSO1COD': siguiente, 'LSOCTIP': 'T', 'TEC2DEL': div_tec, 'TEC2COD': cod_tec, 'LSOCREF': referencia}
+                siguiente += 1
+                self.cursor.execute(
+                    "INSERT INTO LABLSO (SOL3DEL, SOL3SER, SOL3COD, LSO1COD, LSOCTIP, TEC2DEL, TEC2COD, LSOCREF, LSOCDES) "
+                    "VALUES (%s, %s, %s, %s, 'T', %s, %s, %s, %s)",
+                    key + (linea['LSO1COD'], div_tec, cod_tec, referencia, str(nombre)[:255] if nombre else None)
+                )
+                lineas.append(linea)
+                if cod_tec is None:
+                    nuevos += [e for e in datos['errores'] if e == f"Parámetro sin mapear (LABTYC.TYCCREF): {codigo}"]
+            if linea['LSO1COD'] not in propias:
+                propias.append(linea['LSO1COD'])
+
+        # La muestra. Lo que se haya completado en Veolab (punto, etiqueta, tipo declarado) se conserva
+        lugar = payload.get('lugarRecogidaMuestra')
+        valores = (
+            linea_servicio, str(datos['referencia'])[:100], str(datos['descripcion'])[:255] if datos['descripcion'] else None,
+            datos['fecha_toma'], payload.get('observaciones'), str(lugar)[:100] if lugar else None,
+            ",".join(str(n) for n in propias) or "0", datos['json_texto'],
+            str(igeo_id)[:50] if igeo_id is not None else "",      # Vacío, no NULL: así consta que los datos están aquí
+            datos['div_op_type'] if datos['cod_op_type'] else None, datos['cod_op_type'] or None,
+            datos['div_matrix'] if datos['cod_matrix'] else None, datos['cod_matrix'] or None
+        )
+        if anterior is None:
+            number = max([m['SOM1COD'] for m in muestras], default=0) + 1
+            self.cursor.execute(
+                "INSERT INTO LABSOM (LSO2COD, SOMCIDE, SOMCDES, SOMTTOM, SOMCOBS, SOMCLUR, SOMCLIN, SOMCJSO, SOMCIDG, TIO2DEL, "
+                "TIO2COD, MAT2DEL, MAT2COD, SOMBDES, SOL3DEL, SOL3SER, SOL3COD, SOM1COD) VALUES (%s, %s, %s, %s, %s, %s, %s, "
+                "%s, %s, %s, %s, %s, %s, 'F', %s, %s, %s, %s)", valores + key + (number,)
+            )
+        else:
+            self.cursor.execute(
+                "UPDATE LABSOM SET LSO2COD = %s, SOMCIDE = %s, SOMCDES = %s, SOMTTOM = %s, SOMCOBS = %s, SOMCLUR = %s, "
+                "SOMCLIN = %s, SOMCJSO = %s, SOMCIDG = %s, TIO2DEL = %s, TIO2COD = %s, MAT2DEL = %s, MAT2COD = %s, "
+                "SOMBDES = 'F' WHERE " + self.CLAVE_SOL + " AND SOM1COD = %s", valores + key + (number,)
+            )
+
+        # Los otrosParametros que son campos de Veolab, cada uno una vez; los demás campos rellenos en Veolab no se tocan
+        vistos = set()
+        for field, value in self.iter_fields_with_subgroup(payload, "otrosParametros"):
+            campo = self.get_selfdefining(field)
+            if campo is None or (campo.division, campo.code) in vistos:
+                continue
+            lleno = value is not None and str(value).strip() != ""
+            if lleno:
+                vistos.add((campo.division, campo.code))
+            clave = key + (number, campo.division, campo.code)
+            self.cursor.execute("DELETE FROM LABSMA WHERE " + self.CLAVE_SOL + " AND SOM3COD = %s AND AUT3DEL = %s AND AUT3COD = %s",
+                                clave)
+            if lleno:
+                self.cursor.execute(
+                    "INSERT INTO LABSMA (SOL3DEL, SOL3SER, SOL3COD, SOM3COD, AUT3DEL, AUT3COD, SMACVAL) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s)", clave + (str(value),)
+                )
+
+        self.tidy_request_lines(key, {linea_servicio, anterior['LSO2COD'] if anterior else None},
+                                self.sample_lines(anterior) if anterior else set())
+        self.refresh_request_mapping(key, datos['errores'])
+        return nuevos
+
+    def sample_lines(self, sample):
+        # Líneas de técnica de una muestra (vacío si no tiene o si se eliminó en iGEO)
+        return {int(n) for n in str(sample['SOMCLIN'] or "").split(",") if n.strip().isdigit() and int(n) > 0}
+
+    def tidy_request_lines(self, key, services, techniques):
+        # Tras cambiar o quitar una toma: la cantidad de sus líneas de servicio pasa a ser las muestras que las piden, y las
+        # líneas que ya no pide ninguna se quitan. Solo mira las líneas indicadas: el resto no ha cambiado
+        lineas = {linea['LSO1COD']: linea for linea in self.request_lines(key)}
+        muestras = self.request_samples(key)
+        hechas = set()
+        for numero in services:
+            linea = lineas.get(numero)
+            if linea is None or numero in hechas or linea['LSOCTIP'] == 'T':
+                continue
+            # El mismo servicio puede estar en varias líneas (asignado en Veolab): se dejan en la primera
+            grupo = [n for n, x in lineas.items() if x['LSOCTIP'] != 'T' and (n == numero or (
+                linea['SER2COD'] and x['SER2COD'] == linea['SER2COD'] and (x['SER2DEL'] or "") == (linea['SER2DEL'] or "")))]
+            hechas.update(grupo)
+            suyas = [m for m in muestras if m['LSO2COD'] in grupo and m['SOMCLIN'] != self.LINEAS_ELIMINADA]
+            vivas = sum(m['SOMBDES'] != 'T' for m in suyas)
+            primera = min(grupo) if suyas else None
+            self.cursor.execute(
+                "UPDATE LABSOM SET LSO2COD = %s WHERE " + self.CLAVE_SOL + " AND LSO2COD IN ("
+                + ", ".join(str(n) for n in grupo) + ")", (primera,) + key
+            )
+            for n in grupo:
+                if n == primera:
+                    self.cursor.execute("UPDATE LABLSO SET LSONCAN = %s WHERE " + self.CLAVE_SOL + " AND LSO1COD = %s",
+                                        (vivas,) + key + (n,))
+                else:
+                    self.cursor.execute("DELETE FROM LABLSO WHERE " + self.CLAVE_SOL + " AND LSO1COD = %s", key + (n,))
+        if techniques and all(m['SOMCLIN'] is not None for m in muestras if m['SOMBDES'] != 'T'):
+            usadas = set().union(*(self.sample_lines(m) for m in muestras)) if muestras else set()
+            for n in techniques - usadas:
+                self.cursor.execute("DELETE FROM LABLSO WHERE " + self.CLAVE_SOL + " AND LSO1COD = %s AND LSOCTIP = 'T'",
+                                    key + (n,))
+
+    def unresolved_lines(self, key):
+        # ¿Queda algo pedido sin servicio o técnica del catálogo?
+        self.cursor.execute(
+            "SELECT 1 FROM LABLSO WHERE " + self.CLAVE_SOL + " AND ((LSOCTIP = 'T' AND COALESCE(TEC2COD, '') = '') "
+            "OR (COALESCE(LSOCTIP, 'S') <> 'T' AND COALESCE(SER2COD, '') = '' AND COALESCE(LSONCAN, 0) > 0)) LIMIT 1", key
+        )
+        return self.cursor.fetchone() is not None
+
+    def refresh_request_mapping(self, key, errors=()):
+        # Marca de la solicitud (SOLBMAP): queda algo sin equivalencia, falta el cliente o hay que comprobarlo
+        pendientes = any(e.startswith("Cliente") for e in errors)
+        pendientes = pendientes or self.unresolved_lines(key)
+        self.cursor.execute("UPDATE LABSOL SET SOLBMAP = %s WHERE " + self.CLAVE_CAB, ("T" if pendientes else "F",) + key)
+
+    def place_sample(self, payload, datos, igeo_id):
+        # Toma nueva: a la solicitud abierta de su orden de trabajo y su cliente o, si no hay, a una nueva.
+        # Devuelve (clave, si la solicitud es nueva, errores de los que avisar)
+        order = self.work_order(payload)
+        key = self.find_open_request(order, datos['div_client'], datos['cod_client'])
+        nueva = key is None
+        if nueva:
+            key = self.script_create_header(payload, datos, order)
+        errores = self.script_write_sample(key, payload, datos, igeo_id)
+        return key, nueva, datos['errores'] if nueva else errores
+
+    def remove_sample(self, key, number):
+        # Quita la toma de la solicitud (ha pasado a otra)
+        anterior = next(m for m in self.request_samples(key) if m['SOM1COD'] == number)
+        self.cursor.execute("DELETE FROM LABSMA WHERE " + self.CLAVE_SOL + " AND SOM3COD = %s", key + (number,))
+        self.cursor.execute("DELETE FROM LABSOM WHERE " + self.CLAVE_SOL + " AND SOM1COD = %s", key + (number,))
+        self.tidy_request_lines(key, {anterior['LSO2COD']}, self.sample_lines(anterior))
+
+    def notice_text(self, datos, payload):
+        return f"{datos['nombre_cliente']}: {(self.work_order(payload) and payload.get('nombreCliente')) or datos['descripcion']}"[:255]
+
+    def create_grouped(self, payload, client_id, igeo_id, raw_json=None, event="CREATE", text="Solicitud creada"):
+        datos = self.resolve_request(payload, client_id, raw_json)
+        key, nueva, errores = self.place_sample(payload, datos, igeo_id)
+        referencia = datos['referencia']
+        self.logdb(event, f"{text if nueva else 'Toma añadida a la solicitud'}: {referencia}", "/".join(str(k) for k in key))
+        if not nueva:
+            self.mark_unseen(key)
+        self.connection.commit()
+        self.report_request_mapping(referencia, errores)
+        if nueva:       # Un aviso por solicitud, no por toma
+            self.notify_new_request(key, self.notice_text(datos, payload))
+        else:
+            self.notify_request_change(key, f"Toma añadida: {referencia}", True)
+
+    def update_grouped(self, muestra, payload, client_id, igeo_id, raw_json=None):
+        # Modificación de una toma agrupada: solo cambia su muestra. Devuelve False si ya tiene operación (o la solicitud,
+        # planificación o presupuesto) y hay que seguir por las operaciones
+        key = (muestra['DEL3COD'], muestra['SOL1SER'], muestra['SOL1COD'])
+        numero = muestra['SOM1COD']
+        cabecera = self.lock_request(key)
+        muestras = self.request_samples(key)
+        actual = next((m for m in muestras if m['SOM1COD'] == numero), None)
+        if cabecera is None or actual is None:
+            # Se borró en Veolab entretanto: entra como nueva
+            self.create_grouped(payload, client_id, igeo_id, raw_json)
+            return True
+        if actual['OPE2COD'] is not None or cabecera['PLO2COD'] is not None or cabecera['PRE2COD'] is not None:
+            self.connection.rollback()      # Suelta el bloqueo
+            return False
+
+        datos = self.resolve_request(payload, client_id, raw_json)
+        referencia = datos['referencia']
+        order = self.work_order(payload)
+        cliente = (datos['div_client'] or "", datos['cod_client'] or "")
+        cliente_sol = (cabecera['CLI2DEL'] or "", cabecera['CLI2COD'] or "")
+        # Sin cliente en Veolab no se quita el que se haya elegido a mano; y si la solicitud no lo tenía, se completa
+        otro_sitio = order != (cabecera['SOLCOTR'] or "") or (cliente[1] != "" and cliente_sol[1] != "" and cliente != cliente_sol)
+        decidida = cabecera['SOLCEST'] in ('R', 'C')
+        descartada = actual['SOMBDES'] == 'T'
+        otras = sum(m['SOM1COD'] != numero and m['SOMBDES'] != 'T' for m in muestras)
+        destino = None
+        if otro_sitio or decidida:
+            if cliente[1] == "":
+                cliente = cliente_sol
+            destino = self.find_open_request(order, *cliente)
+            if destino == key:
+                destino = None
+        if destino is not None or ((otro_sitio or decidida) and otras > 0):
+            # Cambia de orden o de cliente, o el cliente corrige una de las tomas rechazadas: sale de esta solicitud y entra
+            # en la abierta de su orden o en una nueva. La rechazada la conserva, sin su id, como registro de lo decidido
+            if cliente[1] != "" and datos['cod_client'] == "":
+                self.keep_request_client(datos, cabecera)
+            if decidida:
+                self.cursor.execute("UPDATE LABSOM SET SOMCIDG = NULL WHERE " + self.CLAVE_SOL + " AND SOM1COD = %s", key + (numero,))
+            else:
+                self.remove_sample(key, numero)
+                if otras == 0:
+                    self.cursor.execute(
+                        "UPDATE LABSOL SET SOLCEST = 'C', SOLCMOT = %s, SOLTDEC = NOW() WHERE " + self.CLAVE_CAB,
+                        (f"La toma {referencia} ha pasado en iGEO a la orden de trabajo {order}"[:255],) + key
+                    )
+                else:
+                    self.refresh_request_mapping(key)
+            nuevo, nueva, errores = self.place_sample(payload, datos, igeo_id)
+            self.logdb("UPDATE", f"Toma pasada a otra solicitud: {referencia}",
+                       "/".join(str(k) for k in key) + " -> " + "/".join(str(k) for k in nuevo))
+            sigue = not decidida and otras > 0      # La de origen, pendiente y con una toma menos
+            if sigue:
+                self.mark_unseen(key)
+            if not nueva:
+                self.mark_unseen(nuevo)
+            self.connection.commit()
+            self.report_request_mapping(referencia, errores)
+            if nueva:
+                self.notify_new_request(nuevo, self.notice_text(datos, payload))
+            else:
+                self.notify_request_change(nuevo, f"Toma añadida: {referencia}", True)
+            if sigue:
+                self.notify_request_change(key, f"Toma pasada a otra solicitud: {referencia}")
+            return True
+
+        if otro_sitio:
+            # Es su única toma: la solicitud sigue a la toma
+            self.cursor.execute("UPDATE LABSOL SET SOLCOTR = %s, SOLCREF = %s WHERE " + self.CLAVE_CAB,
+                                (order or None, str(order or referencia)[:100]) + key)
+        if datos['cod_client'] != "" and (datos['div_client'] or "", datos['cod_client']) != cliente_sol:
+            self.cursor.execute("UPDATE LABSOL SET CLI2DEL = %s, CLI2COD = %s, TAR2DEL = %s, TAR2COD = %s WHERE " + self.CLAVE_CAB,
+                                (datos['div_client'], datos['cod_client'], datos['div_tar'], datos['cod_tar']) + key)
+        elif datos['cod_client'] == "" and cliente_sol[1] != "":
+            datos['errores'] = [e for e in datos['errores'] if not e.startswith("Cliente sin mapear")]
+        antes = self.sample_contents(key, numero)
+        errores = self.script_write_sample(key, payload, datos, igeo_id, numero)
+        cambio = self.sample_change(antes, self.sample_contents(key, numero), referencia)
+        if cambio or decidida or descartada:
+            self.mark_unseen(key)
+        if decidida:
+            # El cliente la corrige tras la reclamación del laboratorio: vuelve a quedar pendiente de decidir
+            self.cursor.execute("UPDATE LABSOL SET SOLCEST = 'P', SOLCMOT = NULL, SOLTDEC = NULL, USR2DEL = NULL, USR2COD = NULL WHERE "
+                                + self.CLAVE_CAB, key)
+        self.logdb("UPDATE", f"Solicitud {'reabierta' if decidida else 'actualizada'}: {referencia}", "/".join(str(k) for k in key))
+        self.connection.commit()
+        self.report_request_mapping(referencia, errores)
+        if decidida or descartada:
+            self.notify_new_request(key, self.notice_text(datos, payload))
+        elif cambio:
+            self.notify_request_change(key, cambio)
+        return True
+
+    def keep_request_client(self, datos, cabecera):
+        # La toma sigue sin cliente en iGEO, pero en su solicitud se eligió a mano: se lo lleva a la solicitud nueva
+        datos['div_client'], datos['cod_client'] = cabecera['CLI2DEL'] or "", cabecera['CLI2COD']
+        datos['errores'] = [e for e in datos['errores'] if not e.startswith("Cliente sin mapear")]
+        self.cursor.execute("SELECT TAR2DEL, TAR2COD, CLICNOM FROM SINCLI WHERE DEL3COD = %s AND CLI1COD = %s",
+                            (datos['div_client'], datos['cod_client']))
+        row = self.cursor.fetchone() or {}
+        datos['nombre_cliente'] = row.get('CLICNOM') or ""
+        if row.get('TAR2COD'):
+            datos['div_tar'], datos['cod_tar'] = row.get('TAR2DEL') or "", row['TAR2COD']
+
+    def delete_grouped(self, muestra, referencia):
+        # Baja de una toma agrupada: queda descartada en su solicitud; si no quedan otras, la solicitud se cancela. Devuelve
+        # False si ya tiene operación (o la solicitud, planificación o presupuesto)
+        key = (muestra['DEL3COD'], muestra['SOL1SER'], muestra['SOL1COD'])
+        numero = muestra['SOM1COD']
+        cabecera = self.lock_request(key)
+        muestras = self.request_samples(key)
+        actual = next((m for m in muestras if m['SOM1COD'] == numero), None)
+        if cabecera is not None and actual is not None:
+            if actual['OPE2COD'] is not None or cabecera['PLO2COD'] is not None or cabecera['PRE2COD'] is not None:
+                self.connection.rollback()
+                return False
+            if cabecera['SOLCEST'] in ('P', 'A'):
+                if any(m['SOM1COD'] != numero and m['SOMBDES'] != 'T' for m in muestras):
+                    self.cursor.execute(
+                        "UPDATE LABSOM SET SOMBDES = 'T', SOMCLIN = %s WHERE " + self.CLAVE_SOL + " AND SOM1COD = %s",
+                        (self.LINEAS_ELIMINADA,) + key + (numero,)
+                    )
+                    # La marca de errores solo se revisa si podía venir de sus líneas (también se pone por el cliente)
+                    revisar = (cabecera['CLI2COD'] or "") != "" and self.unresolved_lines(key)
+                    self.tidy_request_lines(key, {actual['LSO2COD']}, self.sample_lines(actual))
+                    if revisar:
+                        self.refresh_request_mapping(key)
+                    self.logdb("DELETE", f"Toma descartada en su solicitud (eliminada en iGEO): {referencia}",
+                               "/".join(str(k) for k in key))
+                    if actual['SOMBDES'] != 'T':
+                        self.mark_unseen(key)
+                    self.connection.commit()
+                    if actual['SOMBDES'] != 'T':
+                        self.notify_request_change(key, f"Toma dada de baja en iGEO: {referencia}")
+                    return True
+                self.cursor.execute(
+                    "UPDATE LABSOL SET SOLCEST = 'C', SOLCMOT = %s, SOLTDEC = NOW() WHERE " + self.CLAVE_CAB,
+                    (self.MOTIVO_BAJA_IGEO,) + key
+                )
+        self.logdb("DELETE", f"Solicitud cancelada (eliminada en iGEO): {referencia}", "")
+        self.connection.commit()
+        return True
+
     def report_request_mapping(self, reference, errores_mapeo):
         # Errores de mapeo de la solicitud en IGELOG y aviso G (sin operación) para Recepción
         if not errores_mapeo:
@@ -1658,8 +2116,81 @@ class DatabaseVeolab (object):
         self.logdb("WARNING", f"Solicitud creada con errores de mapeo: {reference}", "; ".join(errores_mapeo))
         self.notify_reception_error(reference, "Solicitud con errores de mapeo: " + "; ".join(errores_mapeo))
 
-    def notify_new_request(self, request_key, text):
-        # Aviso de solicitud nueva (L) a quien puede decidirla, como hace Veolab al registrarla (LABCON.CONBSOL)
+    def mark_unseen(self, key):
+        # Veolab la señala en el listado (círculo azul) hasta que alguien del laboratorio la abra. Dentro de la transacción
+        if self.column_exists('LABSOL', 'SOLBVIS'):
+            self.cursor.execute("UPDATE LABSOL SET SOLBVIS = NULL WHERE " + self.CLAVE_CAB, key)
+
+    def sample_contents(self, key, number):
+        # Lo que ve el laboratorio de una toma: (lo que se analiza, sus demás datos). Para saber si iGEO ha cambiado algo
+        self.cursor.execute(
+            "SELECT LSO2COD, SOMCLIN, SOMCIDE, SOMCDES, SOMCTIM, SOMTTOM, SOMCLUR, SOMCOBS, MAT2DEL, MAT2COD FROM LABSOM WHERE "
+            + self.CLAVE_SOL + " AND SOM1COD = %s", key + (number,)
+        )
+        toma = self.cursor.fetchone()
+        if toma is None:
+            return None
+        lineas = self.request_lines(key)
+        # Sin SOMCLIN (solicitud anterior a la 3.2), las técnicas son todas las de la solicitud
+        propias = {ln['LSO1COD'] for ln in lineas} if toma['SOMCLIN'] is None else self.sample_lines(toma)
+        analisis = sorted(
+            [str(ln[c] or "") for c in ('LSOCTIP', 'SER2DEL', 'SER2COD', 'TEC2DEL', 'TEC2COD', 'LSOCREF')]
+            for ln in lineas if ln['LSO1COD'] == toma['LSO2COD'] or (ln['LSOCTIP'] == 'T' and ln['LSO1COD'] in propias)
+        )
+        self.cursor.execute(
+            "SELECT AUT3DEL, AUT3COD, SMACVAL FROM LABSMA WHERE " + self.CLAVE_SOL + " AND SOM3COD = %s ORDER BY AUT3DEL, AUT3COD",
+            key + (number,)
+        )
+        campos = [tuple(str(v or "") for v in c.values()) for c in self.cursor.fetchall()]
+        datos = [str(v or "") for c, v in toma.items() if c not in ('LSO2COD', 'SOMCLIN')]
+        return analisis, (datos, campos)
+
+    @staticmethod
+    def sample_change(before, after, reference):
+        # Texto del aviso, o vacío si iGEO ha reenviado la toma sin cambiar nada
+        if before is None or after is None or before == after:
+            return ""
+        if before[0] != after[0]:
+            return f"Servicio o parámetros cambiados: {reference}"
+        return f"Datos cambiados: {reference}"
+
+    def notify_request_change(self, key, text, added=False):
+        # Aviso de que una solicitud que ya estaba ha cambiado, a quien puede decidirla. Nunca interrumpe el proceso
+        try:
+            self.cursor.execute(
+                "SELECT SINCLI.CLICNOM FROM LABSOL LEFT JOIN SINCLI ON (LABSOL.CLI2DEL = SINCLI.DEL3COD "
+                "AND LABSOL.CLI2COD = SINCLI.CLI1COD) WHERE LABSOL.DEL3COD = %s AND LABSOL.SOL1SER = %s AND LABSOL.SOL1COD = %s "
+                "AND LABSOL.SOLCEST = 'P'", key
+            )
+            row = self.cursor.fetchone()
+            if row is not None:         # Decidida o cancelada: no hay nada que decidir
+                self.notify_new_request(key, f"{row['CLICNOM'] or ''}: {text}"[:255], 'added' if added else 'changed')
+        except Exception as e:
+            logging.error(f"No se pudo avisar del cambio en la solicitud {key}: {e}")
+        finally:
+            self.connection.commit()        # Cierra la lectura aunque no se haya avisado a nadie
+
+    def replace_request_notice(self, key, user, added):
+        # Antes de avisar de un cambio a un usuario: False si aún no ha visto el aviso anterior de esa solicitud (o, si es una
+        # toma añadida, si se le avisó hace menos de MINUTOS_TANDA: las de una orden llegan seguidas). Si no, quita el
+        # anterior: cada usuario conserva solo el último de cada solicitud, como en Veolab
+        self.cursor.execute(
+            "SELECT ACCNOT.DEL3COD, ACCNOT.NOT1COD, ACCNOT.NOTTFEC > NOW() - INTERVAL %s MINUTE AS RECIENTE, "
+            "(SELECT COUNT(*) FROM ACCAVI WHERE ACCAVI.AVICTIP = %s AND ACCAVI.NOT2DEL = ACCNOT.DEL3COD "
+            "AND ACCAVI.NOT2COD = ACCNOT.NOT1COD) AS SINVER FROM ACCNOT WHERE ACCNOT.NOTCTIP = %s AND ACCNOT.USU2DEL = %s "
+            "AND ACCNOT.USU2COD = %s AND ACCNOT.SOL2DEL = %s AND ACCNOT.SOL2SER = %s AND ACCNOT.SOL2COD = %s",
+            (self.MINUTOS_TANDA, self.AVISO_NOTIFICACION, self.NOTIF_SOLICITUD, user['DEL3COD'] or "", user['USU1COD']) + tuple(key)
+        )
+        anteriores = self.cursor.fetchall()
+        if any(a['SINVER'] or (added and a['RECIENTE']) for a in anteriores):
+            return False
+        for a in anteriores:
+            self.cursor.execute("DELETE FROM ACCNOT WHERE DEL3COD = %s AND NOT1COD = %s", (a['DEL3COD'], a['NOT1COD']))
+        return True
+
+    def notify_new_request(self, request_key, text, change=None):
+        # Aviso de solicitud nueva (L) a quien puede decidirla, como hace Veolab al registrarla (LABCON.CONBSOL). Con change
+        # ('added' o 'changed'), de un cambio en una que ya estaba
         try:
             self.cursor.execute("SELECT CONBSOL FROM LABCON WHERE CON1COD = 1")
             if (self.cursor.fetchone() or {}).get('CONBSOL') != 'T':
@@ -1672,6 +2203,8 @@ class DatabaseVeolab (object):
                 (self.FUNCION_SOLICITUDES,)
             )
             for usuario in self.cursor.fetchall():
+                if change and not self.replace_request_notice(request_key, usuario, change == 'added'):
+                    continue
                 delegacion = usuario['DEL3COD'] or ""
                 cod_not = self.next_division_key('ACCNOT', 'NOT1COD', delegacion)
                 self.cursor.execute(
@@ -1694,9 +2227,13 @@ class DatabaseVeolab (object):
         self.ensure_connection()
         self.refresh_serial()
         referencia = payload['codigoMuestra']
-        if self.get_request(referencia, igeo_id) is not None or \
+        if (self.grouping_enabled() and self.find_request_sample(referencia, igeo_id) is not None) or \
+                self.get_request(referencia, igeo_id) is not None or \
                 self.sample_exists(referencia, client_id, payload.get('codigoDelegacion'), igeo_id):
             self.logdb("WARNING", f"Alta duplicada ignorada (la solicitud o la muestra ya existe): {referencia}", "", True)
+            return
+        if self.grouping_enabled():
+            self.create_grouped(payload, client_id, igeo_id, raw_json)
             return
         division, serial, code, texto, errores = self.script_create_request(payload, client_id, igeo_id, raw_json)
         self.logdb("CREATE", f"Solicitud creada: {referencia}", f"{division}/{serial}/{code}")
@@ -1709,12 +2246,20 @@ class DatabaseVeolab (object):
         # las operaciones (la solicitud ya generó su operación, o no hay solicitud pero sí operación)
         self.ensure_connection()
         referencia = payload['codigoMuestra']
+        agrupar = self.grouping_enabled()
+        muestra = self.find_request_sample(referencia, igeo_id) if agrupar else None
+        if muestra is not None:
+            self.refresh_serial()       # Puede pasar a una solicitud nueva
+            return self.update_grouped(muestra, payload, client_id, igeo_id, raw_json)
         solicitud = self.get_request(referencia, igeo_id)
         if solicitud is None:
             if self.sample_exists(referencia, client_id, payload.get('codigoDelegacion'), igeo_id):
                 return False
             # No existía: se da de alta como solicitud
             self.refresh_serial()
+            if agrupar:
+                self.create_grouped(payload, client_id, igeo_id, raw_json, "WARNING", "UPDATE de toma inexistente; se crea como solicitud")
+                return True
             division, serial, code, texto, errores = self.script_create_request(payload, client_id, igeo_id, raw_json)
             self.logdb("WARNING", f"UPDATE de toma inexistente; se crea como solicitud: {referencia}", f"idEntidadIgeo={igeo_id}")
             self.connection.commit()
@@ -1723,8 +2268,13 @@ class DatabaseVeolab (object):
             return True
         if solicitud['generada']:
             return False
+        clave = (solicitud['DEL3COD'], solicitud['SOL1SER'], solicitud['SOL1COD'])
+        antes = self.sample_contents(clave, 1) if agrupar else None
         division, serial, code, texto, errores = self.script_create_request(payload, client_id, igeo_id, raw_json, solicitud)
         reabierta = solicitud['SOLCEST'] in ('R', 'C')
+        cambio = self.sample_change(antes, self.sample_contents(clave, 1), referencia) if agrupar else ""
+        if agrupar and (cambio or reabierta):
+            self.mark_unseen(clave)
         if reabierta:
             # El cliente la corrige tras la reclamación del laboratorio: vuelve a quedar pendiente de decidir
             self.cursor.execute(
@@ -1736,6 +2286,8 @@ class DatabaseVeolab (object):
         self.report_request_mapping(referencia, errores)
         if reabierta:
             self.notify_new_request((division, serial, code), texto)
+        elif cambio:
+            self.notify_request_change(clave, cambio)
         return True
 
     def delete_request(self, payload, igeo_id=None):
@@ -1743,6 +2295,9 @@ class DatabaseVeolab (object):
         # False si hay que borrar operaciones como hasta ahora (la solicitud ya generó su operación o no hay solicitud)
         self.ensure_connection()
         referencia = payload['codigoMuestra']
+        muestra = self.find_request_sample(referencia, igeo_id) if self.grouping_enabled() else None
+        if muestra is not None:
+            return self.delete_grouped(muestra, referencia)
         solicitud = self.get_request(referencia, igeo_id)
         if solicitud is None or solicitud['generada']:
             return False
