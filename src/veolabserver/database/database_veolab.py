@@ -628,6 +628,19 @@ class DatabaseVeolab (object):
     def get_report_group_code(self, row):
         # Código del grupo de análisis para el informe: el que pidió iGEO (mensaje guardado en OPECJSO). El del
         # mapeo (SYCCREF) puede ser una lista de códigos separados por comas, que iGEO no entendería
+        codigo = self.get_requested_group_code(row)
+        if codigo:
+            return codigo
+        codigos = split_references(row['SYCCREF'])
+        if not codigos:
+            return row['SYCCREF']
+        if len(codigos) > 1:
+            # Sin el mensaje no se sabe cuál de los códigos se pidió: va el primero, nunca la lista
+            logging.warning(f"Grupo de {row['OPECREF']} con varios códigos y sin mensaje de iGEO guardado: {row['SYCCREF']}")
+        return codigos[0]
+
+    def get_requested_group_code(self, row):
+        # Código del grupo que pidió iGEO, leído del mensaje guardado en la operación; None si no se conserva
         if self.column_exists('LABOPE', 'OPECJSO'):
             self.cursor.execute(
                 "SELECT OPECJSO FROM LABOPE WHERE DEL3COD = %s AND OPE1SER = %s AND OPE1COD = %s",
@@ -645,13 +658,26 @@ class DatabaseVeolab (object):
                         return codigo
                 except (ValueError, KeyError, TypeError, AttributeError) as e:
                     logging.warning(f"No se pudo leer el grupo del mensaje de iGEO de {row['OPECREF']}: {e}")
-        codigos = split_references(row['SYCCREF'])
-        if not codigos:
-            return row['SYCCREF']
-        if len(codigos) > 1:
-            # Sin el mensaje no se sabe cuál de los códigos se pidió: va el primero, nunca la lista
-            logging.warning(f"Grupo de {row['OPECREF']} con varios códigos y sin mensaje de iGEO guardado: {row['SYCCREF']}")
-        return codigos[0]
+        return None
+
+    def choose_report_row(self, rows):
+        # De las filas de una operación (una por informe enviado y por servicio, el informe más reciente primero) se
+        # queda con el informe más reciente y, si la operación tiene varios servicios, con el que pidió iGEO: el
+        # nombre del grupo que se devuelve es el suyo y no el de un servicio añadido después en el laboratorio
+        informe = (rows[0]['INF1DEL'], rows[0]['INF1SER'], rows[0]['INF1COD'])
+        candidatas = [row for row in rows if (row['INF1DEL'], row['INF1SER'], row['INF1COD']) == informe]
+        if len(candidatas) > 1:
+            pedido = self.get_requested_group_code(candidatas[0])
+            if pedido:
+                pedido = str(pedido).strip().casefold()
+                for row in candidatas:
+                    if pedido in [codigo.casefold() for codigo in split_references(row['SYCCREF'])]:
+                        return row
+            # Sin mensaje guardado o sin coincidencia: el primer servicio que tenga código de iGEO para el cliente
+            for row in candidatas:
+                if split_references(row['SYCCREF']):
+                    return row
+        return candidatas[0]
 
     def get_report_document(self, division, serial, code_inf):
         # Obtiene el último PDF del informe que no está en la papelera. Veolab
@@ -695,8 +721,8 @@ class DatabaseVeolab (object):
                 OPECLUR, OPECCAN, OPECREC, OPECTIP, OPENPRE, OPECDTO, OPECTEC, OPEBFAB, OPECTID, 
                 LABOPE.TIO2DEL, LABOPE.TIO2COD, LABOPE.MAT2DEL, LABOPE.MAT2COD, OPEDINI, OPEDFIN, 
                 OPECIDG, SINCLI.CLICIGC, SINCLI.CLICCIG, LABSER.SERCNOM, LABSYC.SYCCREF, 
-                LABINF.DEL3COD AS INF1DEL, INF1SER, INF1COD 
-            FROM LABOPE 
+                LABINF.DEL3COD AS INF1DEL, INF1SER, INF1COD, LABINF.INFDENV
+            FROM LABOPE
             LEFT JOIN SINCLI ON (LABOPE.CLI2DEL = SINCLI.DEL3COD
                 AND LABOPE.CLI2COD = SINCLI.CLI1COD)
             LEFT JOIN LABIYO ON (LABOPE.DEL3COD = LABIYO.OPE3DEL 
@@ -718,12 +744,27 @@ class DatabaseVeolab (object):
         """
         # Solo los del entorno de esta conexión: un informe nunca sale hacia el entorno del que no vino la toma
         query += self.environment_condition('LABOPE.OPECIGO', strict=True)
+        # Como en Veolab: ni los enlaces históricos de la operación ni los informes sustituidos. Sin esto, al reenviar
+        # una operación cuyo informe nuevo aún no tenía fecha de envío salía el PDF del sustituido y quedaba enviada
+        if self.column_exists('LABIYO', 'IYOBHIS'):
+            query += " AND (LABIYO.IYOBHIS IS NULL OR LABIYO.IYOBHIS <> 'T')"
+        if self.column_exists('LABINF', 'INFBSUS'):
+            query += " AND (LABINF.INFBSUS IS NULL OR LABINF.INFBSUS <> 'T')"
+        # El informe enviado más reciente primero: de cada operación solo sale uno (ver abajo)
+        query += " ORDER BY LABOPE.DEL3COD, OPE1SER, OPE1COD, LABINF.INFDENV DESC, INF1SER DESC, INF1COD DESC"
         self.cursor.execute(query)
         rows = self.cursor.fetchall()
         include_pdf_json = self.is_pre_environment()
         reports = []
+        # Un mensaje por operación y ciclo: con varios informes enviados, o con varios servicios en la operación,
+        # salía la misma muestra varias veces y iGEO se quedaba con el último que le llegara
+        operations = {}
         for row in rows:
+            operations.setdefault((row['OPE1DEL'], row['OPE1SER'], row['OPE1COD']), []).append(row)
+        for operation_rows in operations.values():
+            row = operation_rows[0]
             try:
+                row = self.choose_report_row(operation_rows)
                 reports.append(self.build_report(row, include_pdf_json))
             except Exception as e:
                 logging.error(
@@ -1203,19 +1244,27 @@ class DatabaseVeolab (object):
             self.cursor.executemany(query, array_val)
 
         # Tabla LABOYD (departamentos)            
+        # La sentencia del INSERT va aparte de la consulta de la sección: con una sola variable, si la última sección
+        # no tenía fila en LABSEC se ejecutaba el SELECT con los valores del INSERT y la toma se deshacía. Cada
+        # departamento entra una sola vez: dos secciones del mismo departamento daban clave duplicada en LABOYD
         array_val.clear()
+        array_departments = []
         for section in array_sections:
-            query = "SELECT DISTINCT DEP2DEL, DEP2COD FROM LABSEC WHERE DEL3COD = %s AND SEC1COD = %s "
-            self.cursor.execute(query, section)
+            self.cursor.execute(
+                "SELECT DISTINCT DEP2DEL, DEP2COD FROM LABSEC WHERE DEL3COD = %s AND SEC1COD = %s ", section)
             row = self.cursor.fetchone()
-            if row is not None:            
-                query = """
-                    INSERT INTO LABOYD (OPE3DEL, OPE3SER, OPE3COD, DEP3DEL, DEP3COD) 
-                    VALUES (%s, %s, %s, %s, %s)
-                """
-                array_val.append((self.division, self.serial, id_op, row['DEP2DEL'], row['DEP2COD']))
+            if row is not None and row['DEP2COD'] is not None:
+                tuple_department = (row['DEP2DEL'] or '', row['DEP2COD'])
+                if tuple_department not in array_departments:
+                    array_departments.append(tuple_department)
+                    array_val.append((self.division, self.serial, id_op) + tuple_department)
 
-        self.cursor.executemany(query, array_val)
+        if len(array_val) > 0:
+            query = """
+                INSERT INTO LABOYD (OPE3DEL, OPE3SER, OPE3COD, DEP3DEL, DEP3COD)
+                VALUES (%s, %s, %s, %s, %s)
+            """
+            self.cursor.executemany(query, array_val)
 
         # Avisos de errores de mapeo en IGELOG (el canal que el usuario consulta en Veolab).
         # Se emiten con la operación ya insertada: un aviso por código y un resumen por muestra.
