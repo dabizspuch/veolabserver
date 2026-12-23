@@ -169,7 +169,7 @@ def process_performed(body, database):
 # siempre. Vive en memoria: al reiniciar el servicio se avisa una vez más
 held_reports = {}
 last_log_purge = 0.0            # Última purga de IGELOG (una al día)
-LOG_MONTHS = 12                 # Meses de registro que se conservan
+LOG_MONTHS = 0                  # Meses de registro que se conservan; 0 = no se borra nada (pendiente de que David lo decida)
 HELD_NOTICE_SECONDS = 3600      # Entre avisos del mismo informe por el mismo motivo
 HELD_RETRY_SECONDS = 600        # Entre intentos de envío de un informe cuyo envío ha fallado
 
@@ -203,6 +203,8 @@ def release_report(database, operation, reference):
 def purge_log(database):
     # Una vez al día quita del registro de Veolab (IGELOG) lo anterior a LOG_MONTHS meses. Un fallo no detiene los informes
     global last_log_purge
+    if LOG_MONTHS <= 0:
+        return
     if time.time() - last_log_purge < 86400:
         return
     last_log_purge = time.time()
