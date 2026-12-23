@@ -161,8 +161,43 @@ def process_performed(body, database):
         database.end_transaction()
 
 
+# Informes que no han podido salir: clave de la operación -> motivo, hora del último aviso y del último intento. Sin
+# esto, un informe atascado (cliente sin cola, sin PDF, cola inexistente) anotaba una fila en IGELOG por ciclo, para
+# siempre. Vive en memoria: al reiniciar el servicio se avisa una vez más
+held_reports = {}
+HELD_NOTICE_SECONDS = 3600      # Entre avisos del mismo informe por el mismo motivo
+HELD_RETRY_SECONDS = 600        # Entre intentos de envío de un informe cuyo envío ha fallado
+
+
+def hold_report(database, operation, reference, reason, text, details=""):
+    # Deja un informe sin enviar. Lo anota en IGELOG la primera vez y luego una vez por hora, y avisa a Recepción
+    # la primera vez (la notificación sustituye a la anterior de la misma operación)
+    now = time.time()
+    held = held_reports.get(operation)
+    first = held is None or held['reason'] != reason
+    if first or now - held['noticed'] >= HELD_NOTICE_SECONDS:
+        held_reports[operation] = {'reason': reason, 'noticed': now, 'tried': now}
+        database.logdb("ERROR", text, f"{reference} {details}".strip(), True)
+        if first:
+            database.notify_reception_error(reference or "", text, operation)
+    else:
+        held['tried'] = now
+
+
+def release_report(database, operation, reference):
+    # El informe ha salido: se olvida y se quita su aviso
+    if held_reports.pop(operation, None) is None:
+        return
+    try:
+        if database.supports_notifications():
+            database.clear_reception_notifications(reference, operation, commit=True)
+    except Exception as e:
+        logging.warning(f"No se pudo quitar la notificación del informe {reference}: {e}")
+
+
 def process_reports(connection, channel, environment=None):
-    # Envía informes finalizados a la cola de analiticasRealizadas
+    # Envía informes finalizados a la cola de analiticasRealizadas. Devuelve el canal en uso: si el recibido estaba
+    # cerrado se abre otro, y quien llama tiene que seguir con ese
     database = None
     try:
         database = DatabaseVeolab()
@@ -172,51 +207,104 @@ def process_reports(connection, channel, environment=None):
         database.open()
 
         if database.connection is not None:
-            reports = database.get_reports()
-            if reports is not None:                
-                for report in reports:
-                    queue = report.get('cola') # or 'analiticasRealizadas'
-                    report_copy = {k: v for k, v in report.items() if k not in ('cola', 'operacion')}
-                    report_json = json.dumps(report_copy, ensure_ascii=False)
+            include_pdf_json = database.is_pre_environment()
+            rows = database.get_report_rows()
+            pending = set()
+            for row in rows:
+                if stop_event.is_set():
+                    break
+                operation = (row['OPE1DEL'], row['OPE1SER'], row['OPE1COD'])
+                reference = row.get('OPECREF') or ""
+                pending.add(operation)
 
-                    report_to_log = report_copy.copy()
-                    if 'datos' in report_to_log:
-                        report_to_log['datos'] = report_to_log['datos'].copy()
-                        report_to_log['datos'].pop('pdfAnalitica', None)
+                # Sin cola del cliente (SINCLI.CLICCIG) no hay a dónde publicar: no se intenta
+                queue = row.get('CLICCIG')
+                if not queue:
+                    hold_report(database, operation, reference, 'cola',
+                                "Informe NO enviado a iGEO: el cliente no tiene cola de iGEO")
+                    continue
 
-                    report_json_log = json.dumps(report_to_log, ensure_ascii=False)
+                # Sin PDF (fecha de envío puesta a mano o documento borrado) iGEO recibiría los resultados sin documento
+                # y la operación quedaría como enviada: se deja pendiente hasta que el informe tenga su PDF
+                if database.get_report_document(row['INF1DEL'], row['INF1SER'], row['INF1COD']) is None:
+                    hold_report(database, operation, reference, 'pdf',
+                                "Informe NO enviado a iGEO: el informe no tiene documento PDF")
+                    continue
 
-                    logging.info(f"Enviando informe a IGEO: {report['codigoEntidadIgeo']}")
-                    logging.debug(
-                        f"JSON enviado a IGEO - {report['codigoEntidadIgeo']}: {report_json_log}"
-                    )
+                # Un envío fallido no se repite en cada ciclo
+                held = held_reports.get(operation)
+                if held is not None and held['reason'] == 'envio' and time.time() - held['tried'] < HELD_RETRY_SECONDS:
+                    continue
 
-                    if not channel.is_open:
-                        database.logdb("EXCEPTION", "Canal cerrado, no se pudo enviar informe", report['codigoEntidadIgeo'], True)
-                        channel = connection.channel()
-                        channel.confirm_delivery()                        
+                try:
+                    report = database.build_report(row, include_pdf_json)
+                except Exception as e:
+                    logging.error(f"Error al construir el informe de la operación {reference}: {e}. "
+                                  f"Se omite esa muestra y se continúa con el resto.")
+                    continue
+                if not report['datos'].get('pdfAnalitica'):
+                    hold_report(database, operation, reference, 'pdf',
+                                "Informe NO enviado a iGEO: el documento PDF del informe está vacío")
+                    continue
 
-                    for attempt in range(3):  # Hasta 3 intentos
-                        try:
-                            if not channel.is_open:
-                                raise Exception("Canal cerrado")
+                report_copy = {k: v for k, v in report.items() if k not in ('cola', 'operacion')}
+                report_json = json.dumps(report_copy, ensure_ascii=False).encode('utf8')
 
-                            channel.basic_publish(
-                                exchange='analiticasRealizadas_exchange',
-                                routing_key=queue,
-                                body=report_json.encode('utf8'),
-                                properties=pika.BasicProperties(delivery_mode=2),
-                                mandatory=True
-                            )
-                            database.mark_sample_sent(report['operacion'])
-                            database.logdb("OK", "Informe enviado", report['codigoEntidadIgeo'], True)
-                            break  # Éxito, salir del bucle de reintentos
-                        
-                        except Exception as e:
-                            logging.warning(f"Intento {attempt+1} fallido al enviar informe {report['codigoEntidadIgeo']}: {e}")
+                logging.info(f"Enviando informe a IGEO: {report['codigoEntidadIgeo']}")
+                if logging.getLogger().isEnabledFor(logging.DEBUG):
+                    report_to_log = dict(report_copy)
+                    report_to_log['datos'] = {k: v for k, v in report_copy['datos'].items() if k != 'pdfAnalitica'}
+                    logging.debug(f"JSON enviado a IGEO - {report['codigoEntidadIgeo']}: "
+                                  f"{json.dumps(report_to_log, ensure_ascii=False)}")
+                del report, report_copy
+
+                error = None
+                for attempt in range(3):  # Hasta 3 intentos
+                    try:
+                        if not channel.is_open:
+                            channel = connection.channel()
+                            channel.confirm_delivery()
+
+                        channel.basic_publish(
+                            exchange='analiticasRealizadas_exchange',
+                            routing_key=queue,
+                            body=report_json,
+                            properties=pika.BasicProperties(delivery_mode=2),
+                            mandatory=True
+                        )
+                        error = None
+                        break  # Éxito, salir del bucle de reintentos
+
+                    except pika.exceptions.UnroutableError as e:
+                        # La cola del cliente no existe en el servidor: repetirlo no lo arregla
+                        error = f"la cola {queue} no existe en el servidor de iGEO ({e})"
+                        break
+                    except Exception as e:
+                        error = str(e) or type(e).__name__
+                        logging.warning(f"Intento {attempt+1} fallido al enviar informe {reference}: {error}")
+                        if attempt < 2:
                             time.sleep(2)
-                            if attempt == 2:  # último intento
-                                database.logdb("EXCEPTION", f"Excepción al enviar informe {report['codigoEntidadIgeo']}: {str(e)}", report['codigoEntidadIgeo'], True)
+
+                if error is None:
+                    database.mark_sample_sent(operation)
+                    database.logdb("OK", "Informe enviado", reference, True)
+                    release_report(database, operation, reference)
+                else:
+                    hold_report(database, operation, reference, 'envio',
+                                "Informe NO enviado a iGEO: fallo al publicarlo", error)
+
+                # Entre informe e informe se atiende la conexión, para que no caduque con una tanda larga
+                try:
+                    if connection.is_open:
+                        connection.process_data_events(time_limit=0)
+                except Exception as e:
+                    logging.warning(f"Conexión de informes perdida durante el envío: {e}")
+                    break
+
+            # Los que ya no están pendientes (enviados a mano, anulados) se olvidan
+            if not stop_event.is_set():
+                for operation in [op for op in held_reports if op not in pending]:
+                    held_reports.pop(operation, None)
 
         logging.debug("Procesando informes ...")
 
@@ -226,6 +314,8 @@ def process_reports(connection, channel, environment=None):
     finally:
         if database is not None:
             database.close()
+
+    return channel
 
 
 def handle_message(channel, method, body, database, process, queue):
@@ -261,6 +351,16 @@ def handle_message(channel, method, body, database, process, queue):
                   f"{queue}, {minutos} min")
 
 
+def listener_failed(queue, database, error):
+    # Un escuchador no puede empezar a consumir su cola (no existe, sin permiso, canal cerrado). Antes el hilo moría y el
+    # servicio seguía en marcha sin recibir nada. Se anota, se espera (para no reiniciar en bucle) y se reinicia
+    logging.error(f"No se puede escuchar la cola {queue}: {error}")
+    notify_db(database, "ERROR", f"No se puede escuchar la cola {queue} de iGEO; el servicio se reiniciará", str(error))
+    stop_event.wait(300)
+    if not stop_event.is_set():
+        os._exit(1)
+
+
 def listener_receive(channel, database):
     # Escucha la cola analiticasRecibidas
     def callback(ch, method, properties, body):
@@ -269,9 +369,13 @@ def listener_receive(channel, database):
     def on_cancel_callback(method_frame):
         logging.warning(f"Consumidor cancelado en analiticasRecibidas: {method_frame}")
 
-    channel.basic_qos(prefetch_count=50)
-    channel.basic_consume(queue='analiticasRecibidas', on_message_callback=callback, auto_ack=False)
-    channel.add_on_cancel_callback(on_cancel_callback)
+    try:
+        channel.basic_qos(prefetch_count=50)
+        channel.basic_consume(queue='analiticasRecibidas', on_message_callback=callback, auto_ack=False)
+        channel.add_on_cancel_callback(on_cancel_callback)
+    except Exception as e:
+        listener_failed('analiticasRecibidas', database, e)
+        return
 
     logging.info("Esperando muestras ...")
     while not stop_event.is_set():
@@ -294,9 +398,13 @@ def listener_perform(channel, database):
     def on_cancel_callback(method_frame):
         logging.warning(f"Consumidor cancelado en resultadoAnaliticasRealizadas: {method_frame}")
 
-    channel.basic_qos(prefetch_count=50)
-    channel.basic_consume(queue='resultadoAnaliticasRealizadas', on_message_callback=callback, auto_ack=False)
-    channel.add_on_cancel_callback(on_cancel_callback)
+    try:
+        channel.basic_qos(prefetch_count=50)
+        channel.basic_consume(queue='resultadoAnaliticasRealizadas', on_message_callback=callback, auto_ack=False)
+        channel.add_on_cancel_callback(on_cancel_callback)
+    except Exception as e:
+        listener_failed('resultadoAnaliticasRealizadas', database, e)
+        return
     
     logging.info("Esperando resultados ...")
     while not stop_event.is_set():
@@ -356,7 +464,7 @@ def process_reports_loop():
                 channel.confirm_delivery()
                 logging.info("Canal RabbitMQ creado correctamente.")
 
-            process_reports(connection, channel, environment)
+            channel = process_reports(connection, channel, environment)
         except Exception as e:
             logging.error(f"Error en el bucle de informes: {e}")
 
@@ -500,8 +608,16 @@ def run():
             thread_report = Thread(target=process_reports_loop)
             thread_report.start()            
 
+            # Se vigilan los tres hilos: si alguno termina sin que se haya pedido la parada (un error que no ha
+            # tratado), el servicio sale para que systemd lo reinicie, en lugar de seguir vivo a medias
+            hilos = (("analiticasRecibidas", thread_receive), ("resultadoAnaliticasRealizadas", thread_perform),
+                     ("informes", thread_report))
             while not stop_event.is_set():
-                time.sleep(1) 
+                time.sleep(1)
+                for nombre, hilo in hilos:
+                    if hilo is not None and not hilo.is_alive() and not stop_event.is_set():
+                        logging.error(f"El hilo de {nombre} ha terminado, reiniciando servicio")
+                        os._exit(1)
 
             if channel_receive is not None and channel_receive.is_open:
                 channel_receive.stop_consuming()

@@ -713,8 +713,10 @@ class DatabaseVeolab (object):
         
         return base64.b64encode(blob).decode('utf8')
 
-    def get_reports(self):
-        # Obtiene la estructura exacta para enviar el informe a la cola de IGEO
+    def get_report_rows(self):
+        # Una fila por operación con informe pendiente de enviar a iGEO. El informe se construye después, de uno en
+        # uno (build_report): con todos en memoria, cada uno con su PDF, un reenvío múltiple ocupaba cientos de MB
+        # y, mientras se construían, no se atendía la conexión de RabbitMQ
         query = """
             SELECT DISTINCT LABOPE.DEL3COD AS OPE1DEL, OPE1COD, OPE1SER, OPECREF, OPECDES, 
                 OPEDREG, OPETREC, OPECOBS, LABOPE.CLI2DEL, LABOPE.CLI2COD, OPECTEM, OPECENV, 
@@ -754,17 +756,28 @@ class DatabaseVeolab (object):
         query += " ORDER BY LABOPE.DEL3COD, OPE1SER, OPE1COD, LABINF.INFDENV DESC, INF1SER DESC, INF1COD DESC"
         self.cursor.execute(query)
         rows = self.cursor.fetchall()
-        include_pdf_json = self.is_pre_environment()
-        reports = []
+        chosen = []
         # Un mensaje por operación y ciclo: con varios informes enviados, o con varios servicios en la operación,
         # salía la misma muestra varias veces y iGEO se quedaba con el último que le llegara
         operations = {}
         for row in rows:
             operations.setdefault((row['OPE1DEL'], row['OPE1SER'], row['OPE1COD']), []).append(row)
         for operation_rows in operations.values():
-            row = operation_rows[0]
             try:
-                row = self.choose_report_row(operation_rows)
+                chosen.append(self.choose_report_row(operation_rows))
+            except Exception as e:
+                logging.error(
+                    f"Error al elegir el informe de la operación {operation_rows[0].get('OPECREF')}: {e}. "
+                    f"Se omite esa muestra y se continúa con el resto."
+                )
+        return chosen
+
+    def get_reports(self):
+        # Todos los informes pendientes ya construidos. El servicio no lo usa (ver get_report_rows)
+        include_pdf_json = self.is_pre_environment()
+        reports = []
+        for row in self.get_report_rows():
+            try:
                 reports.append(self.build_report(row, include_pdf_json))
             except Exception as e:
                 logging.error(
@@ -1014,6 +1027,14 @@ class DatabaseVeolab (object):
             return data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
         return texto.replace("\n", "\r\n")
 
+    @staticmethod
+    def sample_datetime(payload):
+        # Fecha de la toma. Si iGEO no la manda o viene con otro formato se toma la de ahora, en lugar de tirar la toma
+        try:
+            return datetime.strptime(payload.get('fechaCreacion'), '%d/%m/%Y %H:%M:%S')
+        except (TypeError, ValueError):
+            return datetime.now()
+
     def iter_fields_with_subgroup(self, payload, subgroup_key):
         for field, value in payload.items():
             if field == subgroup_key and isinstance(value, dict):
@@ -1163,17 +1184,17 @@ class DatabaseVeolab (object):
             self.serial,
             id_op,
             payload['codigoMuestra'],
-            payload['muestra'],
+            payload.get('muestra'),
             datetime.now().date(),
-            datetime.strptime(payload['fechaCreacion'], '%d/%m/%Y %H:%M:%S'),
-            payload['observaciones'],
+            self.sample_datetime(payload),
+            payload.get('observaciones'),
             div_client,
             cod_client,
-            payload['temperatura'],
-            payload['tipoEnvase'],
-            payload['lugarRecogidaMuestra'],
-            payload['volumenMuestra'],
-            payload['transportista'],
+            payload.get('temperatura'),
+            payload.get('tipoEnvase'),
+            payload.get('lugarRecogidaMuestra'),
+            payload.get('volumenMuestra'),
+            payload.get('transportista'),
             "E",
             prize,
             discount,
@@ -1335,11 +1356,17 @@ class DatabaseVeolab (object):
             row = self.cursor.fetchone()
             if row is not None:
                 return row
+            # Con id en el mensaje, el respaldo solo vale para operaciones que no tienen el suyo (anteriores a
+            # OPECIDG o creadas a mano). Una con OTRO id es otra toma con el mismo código de muestra: casarla
+            # descartaba el alta como duplicada, o el UPDATE pisaba su cabecera y le cambiaba el id
+            sin_id = " AND (OPECIDG IS NULL OR OPECIDG = 0)"
+        else:
+            sin_id = ""
         div_client, cod_client = self.get_client(client_igeo, codigo_delegacion)
         query = """
             SELECT DEL3COD, OPE1SER, OPE1COD, OPENEST FROM LABOPE
             WHERE OPECREF = %s AND CLI2DEL = %s AND CLI2COD = %s
-        """ + self.environment_condition('LABOPE.OPECIGO')
+        """ + sin_id + self.environment_condition('LABOPE.OPECIGO')
         self.cursor.execute(query, (reference_op, div_client, cod_client))
         return self.cursor.fetchone()
 
@@ -1430,9 +1457,13 @@ class DatabaseVeolab (object):
             )
             row = self.cursor.fetchone()
         if row is None and reference:
+            # Como en get_operation_full: con id en el mensaje no se casa con la solicitud de otra toma
+            sin_id = ""
+            if igeo_id is not None and str(igeo_id).strip() != "":
+                sin_id = " AND (SOLCIDG IS NULL OR SOLCIDG = '' OR SOLCIDG = '0')"
             self.cursor.execute(
                 "SELECT DEL3COD, SOL1SER, SOL1COD, SOLCEST, PLO2COD, PRE2COD FROM LABSOL "
-                "WHERE SOLCORI = 'G' AND SOLCREF = %s" + entorno + " ORDER BY SOLTFEC DESC",
+                "WHERE SOLCORI = 'G' AND SOLCREF = %s" + sin_id + entorno + " ORDER BY SOLTFEC DESC",
                 (str(reference)[:100],)
             )
             row = self.cursor.fetchone()
@@ -1718,14 +1749,14 @@ class DatabaseVeolab (object):
         set_cols = ["OPECDES = %s", "OPECOBS = %s", "OPETREC = %s", "OPECTEM = %s",
                     "OPECENV = %s", "OPECLUR = %s", "OPECCAN = %s", "OPECREC = %s"]
         set_val = [
-            payload['muestra'],
-            payload['observaciones'],
-            datetime.strptime(payload['fechaCreacion'], '%d/%m/%Y %H:%M:%S'),
-            payload['temperatura'],
-            payload['tipoEnvase'],
-            payload['lugarRecogidaMuestra'],
-            payload['volumenMuestra'],
-            payload['transportista'],
+            payload.get('muestra'),
+            payload.get('observaciones'),
+            self.sample_datetime(payload),
+            payload.get('temperatura'),
+            payload.get('tipoEnvase'),
+            payload.get('lugarRecogidaMuestra'),
+            payload.get('volumenMuestra'),
+            payload.get('transportista'),
         ]
         # Si la operación se emparejó por referencia+cliente (respaldo) pero no tenía el
         # id de iGEO guardado, se rellena ahora OPECIDG para que los próximos UPDATE la
