@@ -98,7 +98,12 @@ class DatabaseVeolab (object):
                                     password=db_config.passwd,
                                     database=db_config.database,
                                     cursorclass=pymysql.cursors.DictCursor,
-                                    connect_timeout=20)
+                                    connect_timeout=20,
+                                    # Con la base en otra máquina, un corte de red sin aviso dejaba el hilo esperando
+                                    # la respuesta hasta que caducaba TCP (unos 15 minutos). Al vencer da el error
+                                    # 2013, que es de los que se reintentan
+                                    read_timeout=300,
+                                    write_timeout=300)
         self.cursor = self.connection.cursor()
 
     def open(self):
@@ -356,6 +361,20 @@ class DatabaseVeolab (object):
     NOTIF_IGEO_ERROR = 'G'
     AVISO_NOTIFICACION = 'N'
     FUNCION_RECEPCION = 'LAB_REC'
+
+    def purge_log(self, months=12):
+        # Borra de IGELOG lo anterior a los meses dados, por tandas para no retener la tabla. El servicio anota al menos
+        # una fila por mensaje y dos por informe, y nada lo vaciaba salvo el botón de Configurar iGEO. Devuelve las borradas
+        total = 0
+        for _ in range(50):
+            borradas = self.cursor.execute(
+                "DELETE FROM IGELOG WHERE LOGTFEC < DATE_SUB(NOW(), INTERVAL %s MONTH) LIMIT 5000", (int(months),)
+            )
+            self.connection.commit()
+            total += borradas
+            if borradas < 5000:
+                break
+        return total
 
     def supports_notifications(self):
         # Veolab deja ACCPAR.PARCVBD = '3.0' al terminar la actualización. Se relee cada
@@ -1028,6 +1047,12 @@ class DatabaseVeolab (object):
         return texto.replace("\n", "\r\n")
 
     @staticmethod
+    def cut(value, size):
+        # Recorta un texto de iGEO al tamaño de su columna. MySQL lo corta sin avisar, pero en un servidor en modo
+        # estricto es el error 1406 y la toma no entraba
+        return value[:size] if isinstance(value, str) else value
+
+    @staticmethod
     def sample_datetime(payload):
         # Fecha de la toma. Si iGEO no la manda o viene con otro formato se toma la de ahora, en lugar de tirar la toma
         try:
@@ -1183,18 +1208,18 @@ class DatabaseVeolab (object):
             self.division,
             self.serial,
             id_op,
-            payload['codigoMuestra'],
+            self.cut(payload['codigoMuestra'], 255),
             payload.get('muestra'),
             datetime.now().date(),
             self.sample_datetime(payload),
             payload.get('observaciones'),
             div_client,
             cod_client,
-            payload.get('temperatura'),
-            payload.get('tipoEnvase'),
-            payload.get('lugarRecogidaMuestra'),
-            payload.get('volumenMuestra'),
-            payload.get('transportista'),
+            self.cut(payload.get('temperatura'), 50),
+            self.cut(payload.get('tipoEnvase'), 255),
+            self.cut(payload.get('lugarRecogidaMuestra'), 100),
+            self.cut(payload.get('volumenMuestra'), 50),
+            self.cut(payload.get('transportista'), 100),
             "E",
             prize,
             discount,
@@ -1752,11 +1777,11 @@ class DatabaseVeolab (object):
             payload.get('muestra'),
             payload.get('observaciones'),
             self.sample_datetime(payload),
-            payload.get('temperatura'),
-            payload.get('tipoEnvase'),
-            payload.get('lugarRecogidaMuestra'),
-            payload.get('volumenMuestra'),
-            payload.get('transportista'),
+            self.cut(payload.get('temperatura'), 50),
+            self.cut(payload.get('tipoEnvase'), 255),
+            self.cut(payload.get('lugarRecogidaMuestra'), 100),
+            self.cut(payload.get('volumenMuestra'), 50),
+            self.cut(payload.get('transportista'), 100),
         ]
         # Si la operación se emparejó por referencia+cliente (respaldo) pero no tenía el
         # id de iGEO guardado, se rellena ahora OPECIDG para que los próximos UPDATE la

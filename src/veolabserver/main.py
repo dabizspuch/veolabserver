@@ -79,6 +79,9 @@ def process_received(body, database):
         elif json_body['comando'] == 'DELETE':
             if not (solicitudes and database.delete_request(payload, igeo_id)):
                 database.delete_sample(payload, client_id, igeo_id)
+        else:
+            # Se confirma igualmente, pero deja rastro: antes desaparecía sin anotar nada
+            database.logdb("WARNING", f"Mensaje de iGEO con un comando desconocido: {comando}", referencia, True)
 
         # Si la muestra había fallado antes y ahora entra (p.ej. al reenviarla), se quita
         # su notificación de error. Solo Veolab 3 tiene estas notificaciones.
@@ -165,6 +168,8 @@ def process_performed(body, database):
 # esto, un informe atascado (cliente sin cola, sin PDF, cola inexistente) anotaba una fila en IGELOG por ciclo, para
 # siempre. Vive en memoria: al reiniciar el servicio se avisa una vez más
 held_reports = {}
+last_log_purge = 0.0            # Última purga de IGELOG (una al día)
+LOG_MONTHS = 12                 # Meses de registro que se conservan
 HELD_NOTICE_SECONDS = 3600      # Entre avisos del mismo informe por el mismo motivo
 HELD_RETRY_SECONDS = 600        # Entre intentos de envío de un informe cuyo envío ha fallado
 
@@ -195,6 +200,21 @@ def release_report(database, operation, reference):
         logging.warning(f"No se pudo quitar la notificación del informe {reference}: {e}")
 
 
+def purge_log(database):
+    # Una vez al día quita del registro de Veolab (IGELOG) lo anterior a LOG_MONTHS meses. Un fallo no detiene los informes
+    global last_log_purge
+    if time.time() - last_log_purge < 86400:
+        return
+    last_log_purge = time.time()
+    try:
+        borradas = database.purge_log(LOG_MONTHS)
+        if borradas:
+            logging.info(f"Registro de iGEO: borradas {borradas} filas de más de {LOG_MONTHS} meses")
+    except Exception as e:
+        database.rollback()
+        logging.warning(f"No se pudo purgar el registro de iGEO: {e}")
+
+
 def process_reports(connection, channel, environment=None):
     # Envía informes finalizados a la cola de analiticasRealizadas. Devuelve el canal en uso: si el recibido estaba
     # cerrado se abre otro, y quien llama tiene que seguir con ese
@@ -207,6 +227,7 @@ def process_reports(connection, channel, environment=None):
         database.open()
 
         if database.connection is not None:
+            purge_log(database)
             include_pdf_json = database.is_pre_environment()
             rows = database.get_report_rows()
             pending = set()
@@ -330,7 +351,13 @@ def handle_message(channel, method, body, database, process, queue):
             break
         except Exception as e:
             if not is_unavailable(e):
-                logging.error(f"Error al procesar mensaje en {queue}: {e}")
+                # Ni grabado ni anotado (falló hasta el registro del error). Antes se salía sin confirmarlo ni
+                # rechazarlo: quedaba retenido hasta reiniciar a mano y, con 50 así, la cola se paraba con el servicio
+                # vivo. Se reinicia tras una espera (para no hacerlo en bucle) y RabbitMQ lo entrega de nuevo
+                logging.error(f"Error al procesar mensaje en {queue}, el servicio se reiniciará: {e}")
+                stop_event.wait(60)
+                if not stop_event.is_set():
+                    os._exit(1)
                 return
             if desde is None:
                 desde = time.time()
